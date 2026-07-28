@@ -211,21 +211,21 @@ def test_consolidated_export_survives_a_reloaded_job(client):
 
 
 def test_a_reloaded_job_keeps_the_pricing_it_ran_with(client, monkeypatch):
-    job = start(client, default_aic_user_level=300, copilot_cost_business=25, currency="gbp")
+    job = start(client, copilot_cost_business=25, credits_per_usd=50, currency="gbp")
     wait_for(client, job["id"])
 
     def prices():
         rows = client.get(f"/api/jobs/{job['id']}/consolidated").json()["rows"]
         row = next(r for r in rows if r["user_login"] == "ana")
-        return row["gh_copilot_license_cost"], row["default_aic_usd"], row["currency"]
+        return row["gh_copilot_license_cost"], row["currency"]
 
-    assert prices() == (25.0, 3.0, "GBP")
+    assert prices() == (25.0, "GBP")
 
     # Reloading from disk under a different environment must not re-price it.
     jobstore.STORE = jobstore.JobStore()
     monkeypatch.setenv("COPILOT_COST_BUSINESS", "99")
     monkeypatch.setenv("CURRENCY", "EUR")
-    assert prices() == (25.0, 3.0, "GBP")
+    assert prices() == (25.0, "GBP")
 
 
 def test_consolidated_endpoint_409s_before_the_job_finishes(client):
@@ -306,3 +306,47 @@ def test_job_result_survives_a_store_reset(client):
     reloaded = client.get(f"/api/jobs/{job['id']}/result")
     assert reloaded.status_code == 200
     assert reloaded.json()["totals"]["rows"] == 5
+
+
+# --------------------------------------------------------------------------
+# billing month selector
+# --------------------------------------------------------------------------
+
+
+def test_a_month_is_expanded_into_its_own_date_range(client):
+    job = start(client, month="2026-07", start_date=None, end_date=None)
+    params = job["params"]
+    assert params["month"] == "2026-07"
+    assert params["start_date"] == "2026-07-01"
+    # The month is still running, so it stops at today rather than the 31st.
+    assert params["end_date"] == main.today_utc().isoformat()
+
+
+def test_a_closed_month_runs_to_its_last_day(client):
+    job = start(client, month="2026-06", start_date=None, end_date=None)
+    assert (job["params"]["start_date"], job["params"]["end_date"]) == (
+        "2026-06-01",
+        "2026-06-30",
+    )
+    wait_for(client, job["id"])
+    body = client.get(f"/api/jobs/{job['id']}/consolidated").json()
+    assert body["periods"] == ["2026-06"]
+    assert all(row["billing_period"] == "2026-06" for row in body["rows"])
+
+
+def test_explicit_dates_still_work_and_are_labelled_with_their_month(client):
+    job = start(client)
+    assert job["params"]["month"] == "2026-07"
+
+
+def test_a_bad_month_is_rejected(client):
+    response = client.post(
+        "/api/jobs", json={"enterprise": "acme", "month": "2026-13", "mode": "range"}
+    )
+    assert response.status_code == 400
+    assert "YYYY-MM" in response.json()["detail"]
+
+
+def test_health_offers_the_current_month(client):
+    defaults = client.get("/api/health").json()["defaults"]
+    assert defaults["month"] == main.today_utc().isoformat()[:7]

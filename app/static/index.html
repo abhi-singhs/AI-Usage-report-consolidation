@@ -28,16 +28,17 @@
       </label>
 
       <div class="presets" id="presets">
-        <button type="button" data-preset="7">Last 7 days</button>
-        <button type="button" data-preset="30">Last 30 days</button>
-        <button type="button" data-preset="90">Last 90 days</button>
-        <button type="button" data-preset="mtd">This month</button>
-        <button type="button" data-preset="lastmonth">Last month</button>
+        <button type="button" data-preset="0">This month</button>
+        <button type="button" data-preset="1">Last month</button>
+        <button type="button" data-preset="2">2 months ago</button>
+        <button type="button" data-preset="3">3 months ago</button>
       </div>
 
       <div class="row">
-        <label>Start date <input type="date" id="start_date" required /></label>
-        <label>End date <input type="date" id="end_date" /></label>
+        <label>Billing month
+          <input type="month" id="month" required />
+          <small>One month per report &mdash; licence and status columns describe that month.</small>
+        </label>
       </div>
 
       <div class="row">
@@ -61,6 +62,7 @@
       <div class="row checks">
         <label class="check"><input type="checkbox" id="fetch_seats" checked /> Include Copilot licences</label>
         <label class="check"><input type="checkbox" id="resolve_guids" checked /> Resolve removed users via SCIM</label>
+        <label class="check"><input type="checkbox" id="fetch_audit_log" checked /> Explain suspensions via the audit log</label>
       </div>
 
       <details class="advanced">
@@ -73,12 +75,7 @@
 
         <h3 class="subhead">Consolidated export</h3>
         <div class="row">
-          <label>Default AI credits / user / month
-            <input type="number" id="default_aic_user_level" min="0" step="1" placeholder="0" />
-          </label>
-          <label>Dollar budget assigned / user
-            <input type="number" id="aic_billing_dollar_assigned" min="0" step="0.01" placeholder="from the allowance" />
-          </label>
+
         </div>
         <div class="row">
           <label>Business seat cost <input type="number" id="copilot_cost_business" min="0" step="0.01" placeholder="19" /></label>

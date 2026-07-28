@@ -7,6 +7,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import httpx
@@ -34,6 +35,9 @@ class FakeGitHub:
     # SCIM users keyed by scim_user_id; a missing id yields 404.
     scim_users: dict[str, dict[str, Any]] = field(default_factory=dict)
     scim_status: int | None = None
+    # Audit log entries, returned filtered by the `action:` search phrase.
+    audit_events: list[dict[str, Any]] = field(default_factory=list)
+    audit_status: int | None = None
 
     exports: dict[str, dict[str, Any]] = field(default_factory=dict)
     polls: dict[str, int] = field(default_factory=dict)
@@ -42,6 +46,7 @@ class FakeGitHub:
     downloads: int = 0
     seat_pages: int = 0
     scim_lookups: list[str] = field(default_factory=list)
+    audit_phrases: list[str] = field(default_factory=list)
     _limit_hits: int = 0
 
     # -- helpers -------------------------------------------------------
@@ -152,6 +157,27 @@ class FakeGitHub:
                 json={"total_seats": len(self.seats), "seats": window},
             )
 
+        if path.endswith("/audit-log") and request.method == "GET":
+            params = request.url.params
+            phrase = params.get("phrase", "") or ""
+            self.audit_phrases.append(phrase)
+            if self.audit_status:
+                return httpx.Response(
+                    self.audit_status, headers=self._headers(), json={"message": "Forbidden"}
+                )
+            action = ""
+            for token in phrase.split():
+                if token.startswith("action:"):
+                    action = token[len("action:") :]
+            matching = [e for e in self.audit_events if not action or e.get("action") == action]
+            per_page = int(params.get("per_page", 100) or 100)
+            page = int(params.get("page", 1) or 1)
+            return httpx.Response(
+                200,
+                headers=self._headers(),
+                json=matching[(page - 1) * per_page : page * per_page],
+            )
+
         if "/scim/v2/enterprises/" in path and "/Users/" in path and request.method == "GET":
             scim_id = path.rsplit("/", 1)[-1]
             self.scim_lookups.append(scim_id)
@@ -191,6 +217,41 @@ def scim_user(
         ],
         "meta": {"resourceType": "User", "lastModified": last_modified},
     }
+
+
+def audit_event(
+    action: str,
+    *,
+    user: str | None = None,
+    user_id: int | None = None,
+    scim_user_id: str | None = None,
+    actor: str = "admin-octocat",
+    timestamp: str = "2026-06-15T09:30:00Z",
+) -> dict[str, Any]:
+    """An enterprise audit log entry shaped like the audit log API's."""
+    epoch_ms = int(
+        datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+        * 1000
+    )
+    payload: dict[str, Any] = {
+        "@timestamp": epoch_ms,
+        "created_at": epoch_ms,
+        "_document_id": uuid.uuid4().hex,
+        "action": action,
+        "actor": actor,
+        "actor_id": 999,
+        "business": "acme",
+        "operation_type": "modify",
+    }
+    if user is not None:
+        payload["user"] = user
+    if user_id is not None:
+        payload["user_id"] = user_id
+    if scim_user_id is not None:
+        payload["scim_user_id"] = scim_user_id
+    return payload
 
 
 def seat(

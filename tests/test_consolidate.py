@@ -33,7 +33,6 @@ BASE = Settings(
     cache_enabled=False,
     reuse_existing=False,
     max_retries=1,
-    default_aic_user_level=300.0,
 )
 
 
@@ -293,7 +292,7 @@ def test_a_plain_login_only_matches_a_seat_exactly():
 
 
 def test_punctuation_only_differences_stay_separate_users():
-    settings = Settings(**{**BASE.__dict__, "default_aic_user_level": 0.0})
+    settings = BASE
     rows = [
         {"date": "2026-07-01", "user": "mona-lisa", "ai_credits": "10"},
         {"date": "2026-07-01", "user": "monalisa", "ai_credits": "5"},
@@ -387,7 +386,6 @@ def test_status_does_not_depend_on_row_order(guid_first):
     assert row["user_login"] == "monalisa_acme"
     assert row["aic_consumed"] == 14.0
     assert row["user_status"] == "suspended"
-    assert row["account_state"] == "suspended"
     assert row["user_revoked_date"] == "2026-06-30"
     assert report.resolved_guids == 1
 
@@ -479,15 +477,14 @@ async def test_a_guid_matching_a_live_seat_reports_the_real_login():
     assert july["aic_consumed"] == 25.0
     assert july["github_user_id"] == 303
     assert july["seat_status"] == "pending_cancellation"
-    assert july["user_revoked_date"] == "2026-08-01"
-    assert july["account_state"] == "provisioned"
+    # The seat is only given up on 1 August, so July was not a revoked month.
+    assert july["user_revoked_date"] is None
 
 
 async def test_a_removed_user_keeps_their_identity_and_status():
     _, report = await build_report()
     carla = next(r for r in report.rows if r["user_login"] == "carla@corp.example")
     assert carla["user_status"] == "suspended"
-    assert carla["account_state"] == "suspended"
     assert carla["user_revoked_date"] == "2026-06-30"
     assert carla["seat_status"] == "no_seat"
     assert carla["plan_type"] is None
@@ -501,21 +498,26 @@ async def test_licence_and_pricing_columns_follow_the_plan():
     assert ana["gh_copilot_license_cost"] == 19.0
     assert ana["assigned_via"] == "team:platform"
     assert ana["license_assigned_date"] == "2026-01-15"
+    assert bo["plan_type"] == "enterprise"
     assert bo["gh_copilot_license_cost"] == 39.0
     assert bo["assigned_via"] == "organization:acme-eng"
-    # 300 credits at 100 credits to the dollar.
-    assert ana["default_aic_user_level"] == 300.0
-    assert ana["default_aic_usd"] == 3.0
-    assert ana["aic_billing_dollar_assigned"] == 3.0
     assert ana["currency"] == "USD"
 
 
-async def test_an_explicit_dollar_budget_overrides_the_derived_one():
-    settings = Settings(**{**BASE.__dict__, "aic_billing_dollar_assigned": 12.5})
-    _, report = await build_report(settings)
-    row = report.rows[0]
-    assert row["aic_billing_dollar_assigned"] == 12.5
-    assert row["default_aic_usd"] == 3.0
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("copilot_business", "business"),
+        ("Business", "business"),
+        ("copilot_enterprise", "enterprise"),
+        ("ENTERPRISE", "enterprise"),
+        ("", None),
+        (None, None),
+        ("something_else", None),
+    ],
+)
+def test_plan_type_is_reduced_to_business_or_enterprise(raw, expected):
+    assert seatmod.normalise_plan(raw) == expected
 
 
 async def test_unresolvable_guids_are_reported_as_is_with_a_warning():
@@ -569,8 +571,6 @@ async def test_csv_has_exactly_the_requested_columns_in_order():
         "user_login",
         "license_assigned_date",
         "gh_copilot_license_cost",
-        "default_aic_user_level",
-        "aic_billing_dollar_assigned",
         "aic_consumed",
         "user_status",
         "user_revoked_date",
@@ -579,12 +579,14 @@ async def test_csv_has_exactly_the_requested_columns_in_order():
         "assigned_via",
         "last_activity_at",
         "github_user_id",
-        "account_state",
-        "default_aic_usd",
         "aic_consumed_usd",
         "currency",
         "billing_period",
+        "suspended_at",
+        "removed_at",
     ]
+    assert "account_state" not in header
+    assert "default_aic_usd" not in header
     assert header == list(consol.COLUMNS)
     assert len(list(reader)) == len(report.rows)
 
