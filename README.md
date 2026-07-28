@@ -18,14 +18,44 @@ download the artifact, parse it. This tool handles that whole dance, including r
 
 ## Quick start
 
+Requires **Python 3.10+**. Four commands: make a virtualenv, install, add your token, run.
+
+**macOS / Linux**
+
 ```bash
-cp .env.example .env       # then put your token in GITHUB_TOKEN
-./run.sh                   # creates .venv, installs deps, serves http://127.0.0.1:8000
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env                      # then put your token in GITHUB_TOKEN
+.venv/bin/python -m uvicorn app.main:app --port 8000
 ```
 
-Open <http://127.0.0.1:8000>, enter the enterprise slug, pick a date range, hit **Run report**.
+**Windows** — the same steps; works in both PowerShell and Command Prompt.
 
-To share this tool, just share the folder — the only things it needs are Python 3.10+ and a token.
+```
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+copy .env.example .env
+.venv\Scripts\python -m uvicorn app.main:app --port 8000
+```
+
+Then open <http://127.0.0.1:8000>, enter the enterprise slug, pick a date range, hit **Run report**.
+
+The first three commands are one-time setup — after that, only the last one is needed to start it.
+
+Useful extras on either OS:
+
+| Want | Add |
+| --- | --- |
+| A different port | `--port 8123` |
+| Reachable from other machines | `--host 0.0.0.0` |
+| Auto-restart while editing code | `--reload` |
+
+To share this tool, just share the folder — all it needs is Python 3.10+ and a token.
+
+> **Windows note:** if `py` isn't recognised, install Python with `winget install Python.Python.3.12`
+> or from <https://www.python.org/downloads/windows/> (tick **Add python.exe to PATH**), then reopen
+> the terminal. Calling `.venv\Scripts\python` directly like this means you never have to activate
+> the venv, so PowerShell's script execution policy never gets in the way.
 
 ## Token
 
@@ -39,6 +69,18 @@ The token must belong to an **enterprise owner or billing manager**.
 Supply it via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced → Token
 override** in the UI. The override is held in memory for the request only — it is never written to
 disk and never appears in the log.
+
+Setting it in the environment instead of `.env`:
+
+| Shell | Command |
+| --- | --- |
+| bash / zsh | `export GITHUB_TOKEN=ghp_xxx` |
+| PowerShell (this session) | `$env:GITHUB_TOKEN = 'ghp_xxx'` |
+| PowerShell (persist for your user) | `setx GITHUB_TOKEN ghp_xxx` — then reopen the terminal |
+| Command Prompt | `set GITHUB_TOKEN=ghp_xxx` |
+
+`GH_TOKEN` is accepted as a fallback, so if you're already signed in with the GitHub CLI
+(`gh auth login`) that token is picked up automatically.
 
 For a `ghe.com` tenant, set `GITHUB_API_URL=https://api.SUBDOMAIN.ghe.com`.
 
@@ -58,21 +100,31 @@ per-column filters, and CSV/JSON downloads of either the rollup or the raw rows.
 
 ## The CLI
 
-```bash
-source .venv/bin/activate
+Same setup as above, then call the venv's Python directly — no activation needed.
 
+**macOS / Linux** — `.venv/bin/python -m app.cli …`
+**Windows** — `.venv\Scripts\python -m app.cli …`
+
+```bash
 # per-day table to stdout
-python -m app.cli --enterprise ACME --start 2026-07-01 --end 2026-07-28
+.venv/bin/python -m app.cli --enterprise ACME --start 2026-07-01 --end 2026-07-28
 
 # broken down by org and model, written to CSV
-python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-28 \
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-28 \
   --group-by organization,model --format csv --out out/ai-credits.csv
 
 # one org only, as JSON
-python -m app.cli -e ACME -s 2026-07-01 -f organization=acme-eng --format json
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 -f organization=acme-eng --format json
 
 # raw report rows, unaggregated
-python -m app.cli -e ACME -s 2026-07-01 --raw --format csv --out out/raw.csv
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --raw --format csv --out out/raw.csv
+```
+
+The same commands on Windows — everything after the interpreter is identical; only line
+continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
+
+```
+.venv\Scripts\python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-28 --group-by organization,model --format csv --out out/ai-credits.csv
 ```
 
 | Flag | Meaning |
@@ -91,6 +143,9 @@ python -m app.cli -e ACME -s 2026-07-01 --raw --format csv --out out/raw.csv
 
 Progress goes to stderr and data to stdout, so `... --format csv > report.csv` works. Exit codes:
 `0` success, `1` API/report failure, `2` bad input, `130` interrupted.
+
+> On **Windows PowerShell 5.1**, `>` writes UTF‑16 files, which Excel mis-reads. Prefer `--out
+> report.csv` (always UTF‑8), or use PowerShell 7+.
 
 ## How the per-day breakdown is produced
 
@@ -193,7 +248,11 @@ out/                results, cache and job snapshots (gitignored)
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest
+.venv/bin/python -m pytest          # macOS / Linux
+```
+
+```powershell
+.venv\Scripts\python -m pytest         # Windows
 ```
 
 The suite runs the whole stack against an `httpx.MockTransport` fake of the usage report API —
@@ -211,3 +270,15 @@ no token needed.
 | No rows returned | No AI credit usage in that window, or the range predates AI credit billing. |
 | "Falling back to per-day exports" | Expected — the range export had no usable per-row date. |
 | Run feels slow | That's the rate limiter pacing export creation. Raise `MAX_CONCURRENCY`, or keep `REUSE_EXISTING`/`CACHE_ENABLED` on for repeat runs. |
+
+### Windows specifics
+
+| Symptom | Fix |
+| --- | --- |
+| `py` / `python` is not recognized | Install Python (`winget install Python.Python.3.12`) and reopen the terminal. |
+| `python` opens the Microsoft Store | Use `py -3` instead, or turn off *Settings → Apps → Advanced app settings → App execution aliases → python.exe*. |
+| `Activate.ps1 cannot be loaded because running scripts is disabled` | Don't activate — call `.venv\Scripts\python` directly, as shown above. |
+| `[Errno 13] Permission denied` creating `.venv` | The folder is in a synced/protected location (OneDrive, Program Files). Move it under `C:\Users\<you>\` and retry. |
+| `[WinError 10013]` / port already in use | Something else holds port 8000. Add `--port 8123`. |
+| Browser can't reach the UI from another device | Add `--host 0.0.0.0` and approve the Windows Defender firewall prompt. |
+| CSV opens as gibberish in Excel | You redirected with `>` in PowerShell 5.1, which writes UTF‑16. Use `--out file.csv` instead. |
