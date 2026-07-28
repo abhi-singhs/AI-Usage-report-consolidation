@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from datetime import date, timedelta
 
 import pytest
 
 from app import cli
+from app import consolidate as consol
 from app.engine import collect as real_collect
 
-from .fake_github import FakeGitHub
+from .fake_github import FakeGitHub, scim_user, seat
+
+CLI_GUID = "0f0e0d0c-0b0a-4908-8706-050403020100"
 
 
 def dated_rows(start: str, end: str):
@@ -22,7 +26,7 @@ def dated_rows(start: str, end: str):
             {
                 "date": day.isoformat(),
                 "organization": "acme" if day.day % 2 else "beta",
-                "user": "ana",
+                "user": "ana" if day.day % 2 else CLI_GUID,
                 "ai_credits": "2",
             }
         )
@@ -38,7 +42,11 @@ def patched(monkeypatch):
     monkeypatch.setenv("REQUEST_MIN_INTERVAL", "0")
     monkeypatch.setenv("CREATE_MIN_INTERVAL", "0")
     monkeypatch.setenv("POLL_INITIAL_INTERVAL", "0.01")
-    api = FakeGitHub(rows_for=dated_rows)
+    api = FakeGitHub(
+        rows_for=dated_rows,
+        seats=[seat("ana", 101, plan_type="business", team="platform")],
+        scim_users={CLI_GUID: scim_user(CLI_GUID, "gone@corp.example", active=False)},
+    )
 
     async def wrapper(settings, enterprise, start, end=None, **kwargs):
         kwargs["transport"] = api.transport()
@@ -92,6 +100,89 @@ def test_raw_output(patched, capsys):
 def test_per_day_mode(patched, capsys):
     assert cli.main([*BASE_ARGS, "--mode", "per-day"]) == 0
     assert patched.created == 4
+
+
+def test_consolidated_csv_output(patched, capsys):
+    args = [
+        *BASE_ARGS,
+        "--consolidated",
+        "--format",
+        "csv",
+        "--default-aic-level",
+        "300",
+    ]
+    assert cli.main(args) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0] == ",".join(consol.COLUMNS)
+
+    rows = list(csv.DictReader(lines))
+    by_login = {row["user_login"]: row for row in rows}
+    # The removed user's GUID was resolved through SCIM.
+    assert "gone@corp.example" in by_login
+    assert by_login["gone@corp.example"]["user_status"] == "suspended"
+    assert by_login["gone@corp.example"]["seat_status"] == "no_seat"
+    assert by_login["ana"]["plan_type"] == "business"
+    assert by_login["ana"]["gh_copilot_license_cost"] == "19.0"
+    assert by_login["ana"]["default_aic_usd"] == "3.0"
+    assert by_login["ana"]["billing_period"] == "2026-07"
+
+
+def test_consolidated_json_output_carries_the_summary(patched, capsys):
+    assert cli.main([*BASE_ARGS, "--consolidated", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["columns"] == list(consol.COLUMNS)
+    assert payload["periods"] == ["2026-07"]
+    assert payload["resolved_guids"] == 1
+    assert payload["row_count"] == len(payload["rows"])
+
+
+def test_consolidated_table_output(patched, capsys):
+    assert cli.main([*BASE_ARGS, "--consolidated"]) == 0
+    out = capsys.readouterr().out
+    assert "billing_period" in out
+    assert "gone@corp.example" in out
+
+
+def test_no_resolve_guids_leaves_the_guid_in_place(patched, capsys):
+    args = [*BASE_ARGS, "--consolidated", "--format", "json", "--no-resolve-guids"]
+    assert cli.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert patched.scim_lookups == []
+    assert any(row["user_login"] == CLI_GUID for row in payload["rows"])
+
+
+def test_no_seats_skips_the_licence_lookup(patched, capsys):
+    args = [*BASE_ARGS, "--consolidated", "--format", "json", "--no-seats"]
+    assert cli.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert patched.seat_pages == 0
+    assert all(row["seat_status"] == "no_seat" for row in payload["rows"])
+
+
+def test_pricing_overrides_apply(patched, capsys):
+    args = [
+        *BASE_ARGS,
+        "--consolidated",
+        "--format",
+        "json",
+        "--copilot-cost-business",
+        "21",
+        "--credits-per-usd",
+        "50",
+        "--currency",
+        "eur",
+        "--aic-dollar-assigned",
+        "7.5",
+    ]
+    assert cli.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    ana = next(r for r in payload["rows"] if r["user_login"] == "ana")
+    assert ana["gh_copilot_license_cost"] == 21.0
+    assert ana["currency"] == "EUR"
+    assert ana["aic_billing_dollar_assigned"] == 7.5
+    # 4 credits over the range at 50 credits to the unit.
+    assert ana["aic_consumed"] == 4.0
+    assert ana["aic_consumed_usd"] == 0.08
 
 
 def test_missing_token_exits_2(patched, monkeypatch, capsys):

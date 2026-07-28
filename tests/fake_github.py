@@ -14,7 +14,11 @@ import httpx
 
 @dataclass
 class FakeGitHub:
-    """Mimics create/list/get usage report exports plus artifact downloads."""
+    """Mimics create/list/get usage report exports plus artifact downloads.
+
+    Also serves the Copilot seats and enterprise SCIM endpoints the consolidated
+    export depends on, so the whole join can be exercised offline.
+    """
 
     rows_for: Callable[[str, str], list[dict[str, Any]]]
     polls_before_ready: int = 1
@@ -24,11 +28,20 @@ class FakeGitHub:
     fail_ranges: set[str] = field(default_factory=set)
     remaining: int = 5000
 
+    # Copilot seats: a list of raw seat payloads, or a status code to fail with.
+    seats: list[dict[str, Any]] = field(default_factory=list)
+    seats_status: int | None = None
+    # SCIM users keyed by scim_user_id; a missing id yields 404.
+    scim_users: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scim_status: int | None = None
+
     exports: dict[str, dict[str, Any]] = field(default_factory=dict)
     polls: dict[str, int] = field(default_factory=dict)
     calls: list[tuple[str, str]] = field(default_factory=list)
     created: int = 0
     downloads: int = 0
+    seat_pages: int = 0
+    scim_lookups: list[str] = field(default_factory=list)
     _limit_hits: int = 0
 
     # -- helpers -------------------------------------------------------
@@ -123,4 +136,83 @@ class FakeGitHub:
                 json={"resources": {"core": {"limit": 5000, "remaining": self.remaining}}},
             )
 
+        if path.endswith("/copilot/billing/seats") and request.method == "GET":
+            if self.seats_status:
+                return httpx.Response(
+                    self.seats_status, headers=self._headers(), json={"message": "Forbidden"}
+                )
+            self.seat_pages += 1
+            params = request.url.params
+            per_page = int(params.get("per_page", 100) or 100)
+            page = int(params.get("page", 1) or 1)
+            window = self.seats[(page - 1) * per_page : page * per_page]
+            return httpx.Response(
+                200,
+                headers=self._headers(),
+                json={"total_seats": len(self.seats), "seats": window},
+            )
+
+        if "/scim/v2/enterprises/" in path and "/Users/" in path and request.method == "GET":
+            scim_id = path.rsplit("/", 1)[-1]
+            self.scim_lookups.append(scim_id)
+            if self.scim_status:
+                return httpx.Response(
+                    self.scim_status, headers=self._headers(), json={"message": "Forbidden"}
+                )
+            user = self.scim_users.get(scim_id)
+            if user is None:
+                return httpx.Response(404, headers=self._headers(), json={"message": "Not Found"})
+            return httpx.Response(200, headers=self._headers(), json=user)
+
         return httpx.Response(404, headers=self._headers(), json={"message": "Not Found"})
+
+
+def scim_user(
+    scim_id: str,
+    user_name: str,
+    *,
+    active: bool = True,
+    display_name: str | None = None,
+    external_id: str = "E0001",
+    email: str | None = None,
+    last_modified: str = "2026-06-30T12:00:00Z",
+) -> dict[str, Any]:
+    """A SCIM ``User`` resource shaped like GitHub's."""
+    return {
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "id": scim_id,
+        "externalId": external_id,
+        "userName": user_name,
+        "displayName": display_name or user_name,
+        "active": active,
+        "emails": [
+            {"value": email or (user_name if "@" in user_name else f"{user_name}@example.com"),
+             "primary": True}
+        ],
+        "meta": {"resourceType": "User", "lastModified": last_modified},
+    }
+
+
+def seat(
+    login: str,
+    user_id: int,
+    *,
+    created_at: str = "2026-01-15T10:00:00Z",
+    plan_type: str = "business",
+    last_activity_at: str | None = "2026-07-02T09:00:00Z",
+    pending_cancellation_date: str | None = None,
+    team: str | None = None,
+    organization: str | None = "acme-eng",
+) -> dict[str, Any]:
+    """A Copilot seat payload shaped like the enterprise seats API."""
+    return {
+        "created_at": created_at,
+        "updated_at": created_at,
+        "pending_cancellation_date": pending_cancellation_date,
+        "last_activity_at": last_activity_at,
+        "last_activity_editor": "vscode",
+        "plan_type": plan_type,
+        "assignee": {"login": login, "id": user_id, "type": "User"},
+        "assigning_team": {"name": team, "slug": team} if team else None,
+        "organization": {"login": organization} if organization else None,
+    }
