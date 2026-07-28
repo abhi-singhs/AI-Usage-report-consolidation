@@ -7,7 +7,7 @@ from typing import Any, Callable, Mapping
 
 import httpx
 
-from .config import API_VERSION, FINE_GRAINED_HELP, Settings
+from .config import API_VERSION, Settings
 from .ratelimit import RateLimiter
 
 RETRY_STATUS = {408, 429, 500, 502, 503, 504}
@@ -30,22 +30,14 @@ def _friendly(status: int, url: str, body: str) -> str:
     if len(detail) > 400:
         detail = detail[:400] + "..."
     hints = {
-        401: (
-            "Authentication failed. The token is missing, expired, or not a "
-            "fine-grained token — these endpoints reject classic PATs and OAuth "
-            "tokens. " + FINE_GRAINED_HELP
-        ),
+        401: "Authentication failed. Check GITHUB_TOKEN is set and not expired.",
         403: (
-            "Forbidden. Use a fine-grained token owned by the enterprise, belonging to "
-            "an enterprise admin or billing manager, with the enterprise permission "
-            '"Enterprise billing" (read). Classic PATs are not accepted here, whatever '
-            "their scopes."
+            "Forbidden. The token must belong to an enterprise admin or billing manager "
+            "(classic PAT scope: manage_billing:enterprise)."
         ),
         404: (
             "Not found. Check the enterprise slug (the value in the URL at "
-            "github.com/enterprises/<slug>) and that billing usage reports are enabled. "
-            "A fine-grained token whose resource owner is not this enterprise also "
-            "returns 404 rather than 403."
+            "github.com/enterprises/<slug>) and that billing usage reports are enabled."
         ),
         422: "The API rejected the request parameters.",
     }
@@ -215,32 +207,19 @@ class GitHubClient:
             )
 
 
-async def check_token(
-    settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
-) -> dict[str, Any]:
-    """Validate the token, classify its type and report the rate limit budget."""
-    info = settings.token_info()
-    base: dict[str, Any] = {"type": info.as_dict()}
-
+async def check_token(settings: Settings) -> dict[str, Any]:
+    """Validate the token and report the core rate limit budget."""
     if not settings.token:
-        return {**base, "ok": False, "reason": info.message or "no token configured"}
-
-    if info.rejected and not settings.allow_unsupported_token:
-        # No point spending a request: the usage-report API will refuse this token.
-        return {**base, "ok": False, "usable": False, "reason": info.message}
-
+        return {"ok": False, "reason": "no token configured"}
     limiter = RateLimiter(max_concurrency=1, request_min_interval=0.0, create_min_interval=0.0)
-    async with GitHubClient(settings, limiter, transport=transport) as client:
+    async with GitHubClient(settings, limiter) as client:
         try:
             data = await client.get_json("/rate_limit")
         except GitHubError as exc:
-            return {**base, "ok": False, "reason": str(exc), "status": exc.status}
+            return {"ok": False, "reason": str(exc), "status": exc.status}
         core = (data.get("resources") or {}).get("core", {})
         return {
-            **base,
             "ok": True,
-            "usable": not info.rejected,
-            "warning": info.message or None,
             "limit": core.get("limit"),
             "remaining": core.get("remaining"),
             "reset": core.get("reset"),

@@ -19,114 +19,9 @@ load_dotenv(ROOT / ".env")
 REPORT_TYPE = "ai_credit"
 API_VERSION = "2026-03-10"
 
-# The billing usage-report endpoints only accept fine-grained tokens. Classic
-# PATs and OAuth tokens are rejected by the API regardless of their scopes, so
-# catch them locally and explain what to do instead of surfacing a bare 403.
-TOKEN_PREFIXES: tuple[tuple[str, str, str], ...] = (
-    ("github_pat_", "fine_grained", "fine-grained personal access token"),
-    ("ghp_", "classic", "classic personal access token"),
-    ("gho_", "oauth", "OAuth access token (for example from `gh auth login`)"),
-    ("ghu_", "app_user", "GitHub App user access token"),
-    ("ghs_", "app_installation", "GitHub App installation access token"),
-    ("ghr_", "refresh", "GitHub App refresh token"),
-)
-
-SUPPORTED_TOKEN_KINDS = frozenset({"fine_grained"})
-REJECTED_TOKEN_KINDS = frozenset({"classic", "oauth", "refresh"})
-
-FINE_GRAINED_HELP = (
-    "You need a fine-grained personal access token: create one at "
-    "https://github.com/settings/personal-access-tokens/new — set Resource owner to your "
-    'enterprise, then grant the enterprise permission "Enterprise billing" (read). '
-    'The token starts with "github_pat_".'
-)
-
 
 class ConfigError(ValueError):
     """Raised for invalid user-supplied configuration."""
-
-
-class TokenTypeError(ConfigError):
-    """Raised when the token is a type the usage-report API will not accept."""
-
-
-@dataclass(frozen=True)
-class TokenInfo:
-    """What kind of credential we were given, and whether it can work."""
-
-    kind: str = "missing"
-    label: str = "no token"
-    supported: bool = False
-    rejected: bool = False
-    message: str = ""
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "label": self.label,
-            "supported": self.supported,
-            "rejected": self.rejected,
-            "message": self.message,
-        }
-
-
-def classify_token(token: str | None) -> TokenInfo:
-    """Identify a GitHub credential from its prefix."""
-    value = (token or "").strip()
-    if not value:
-        return TokenInfo(
-            kind="missing",
-            label="no token",
-            message="No token configured. " + FINE_GRAINED_HELP,
-        )
-
-    for prefix, kind, label in TOKEN_PREFIXES:
-        if not value.startswith(prefix):
-            continue
-        if kind in SUPPORTED_TOKEN_KINDS:
-            return TokenInfo(kind=kind, label=label, supported=True)
-        if kind in REJECTED_TOKEN_KINDS:
-            return TokenInfo(
-                kind=kind,
-                label=label,
-                rejected=True,
-                message=(
-                    f"This is a {label} ({prefix}…). The enterprise billing usage-report "
-                    "API only accepts fine-grained tokens, so this will be rejected no "
-                    "matter which scopes it has. " + FINE_GRAINED_HELP
-                ),
-            )
-        return TokenInfo(
-            kind=kind,
-            label=label,
-            message=(
-                f"This looks like a {label} ({prefix}…). These use fine-grained "
-                "permissions, so it may work if it has enterprise billing read access, "
-                "but it is untested here. If the API rejects it, use a fine-grained "
-                "personal access token instead."
-            ),
-        )
-
-    return TokenInfo(
-        kind="unknown",
-        label="unrecognised token format",
-        message=(
-            "The token does not match any known GitHub token prefix. The usage-report "
-            "API needs a fine-grained token. " + FINE_GRAINED_HELP
-        ),
-    )
-
-
-def ensure_supported_token(token: str | None, *, allow_unsupported: bool = False) -> TokenInfo:
-    """Classify a token and raise if it is one the API is known to reject."""
-    info = classify_token(token)
-    if info.kind == "missing":
-        raise TokenTypeError(info.message)
-    if info.rejected and not allow_unsupported:
-        raise TokenTypeError(
-            info.message + " (Set ALLOW_UNSUPPORTED_TOKEN=true to try anyway.)"
-        )
-    return info
 
 
 def _env_str(name: str, default: str = "") -> str:
@@ -174,7 +69,6 @@ class Settings:
     reuse_existing: bool = True
     cache_enabled: bool = True
     send_email: bool = False
-    allow_unsupported_token: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -193,19 +87,7 @@ class Settings:
             http_timeout=max(5.0, _env_float("HTTP_TIMEOUT", 60.0)),
             reuse_existing=_env_bool("REUSE_EXISTING", True),
             cache_enabled=_env_bool("CACHE_ENABLED", True),
-            allow_unsupported_token=_env_bool("ALLOW_UNSUPPORTED_TOKEN", False),
         )
-
-    def token_info(self) -> TokenInfo:
-        """Classify the configured token without raising."""
-        return classify_token(self.token)
-
-    def require_supported_token(self) -> TokenInfo:
-        """Classify the configured token, raising if the API will reject it."""
-        return ensure_supported_token(
-            self.token, allow_unsupported=self.allow_unsupported_token
-        )
-
 
     def merge(self, **overrides: Any) -> "Settings":
         """Return a copy with non-``None`` overrides applied."""
