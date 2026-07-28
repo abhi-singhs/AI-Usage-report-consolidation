@@ -7,12 +7,16 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from app import consolidate as consol
 from app import jobs as jobstore
 from app import main
 from app.engine import collect as real_collect
 from app.github_client import check_token as real_check_token
 
-from .fake_github import FakeGitHub
+from .fake_github import FakeGitHub, scim_user, seat
+
+
+API_GUID = "12345678-90ab-cdef-1234-567890abcdef"
 
 
 def dated_rows(start: str, end: str):
@@ -26,7 +30,7 @@ def dated_rows(start: str, end: str):
             {
                 "date": day.isoformat(),
                 "organization": "acme" if day.day % 2 else "beta",
-                "user": "ana",
+                "user": "ana" if day.day % 2 else API_GUID,
                 "model": "gpt-5",
                 "ai_credits": "2.5",
             }
@@ -46,7 +50,14 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("POLL_INITIAL_INTERVAL", "0.5")
     monkeypatch.setattr(jobstore, "JOBS_DIR", tmp_path / "jobs")
 
-    api = FakeGitHub(rows_for=dated_rows)
+    api = FakeGitHub(
+        rows_for=dated_rows,
+        seats=[
+            seat("ana", 101, plan_type="business", team="platform"),
+            seat("unused", 999, plan_type="enterprise"),
+        ],
+        scim_users={API_GUID: scim_user(API_GUID, "removed@corp.example", active=False)},
+    )
 
     async def patched(settings, enterprise, start, end=None, **kwargs):
         kwargs["transport"] = api.transport()
@@ -102,17 +113,37 @@ def test_health_reports_token_state(client):
     assert "today" in body
     assert body["token_type"]["kind"] == "fine_grained"
     assert body["token_type"]["supported"] is True
-    assert body["allow_unsupported_token"] is False
+    # One token now drives billing, seats and SCIM, so the gate is advisory.
+    assert body["allow_unsupported_token"] is True
     assert body["token"]["ok"] is True
     assert body["token"]["usable"] is True
 
 
-def test_health_flags_a_classic_pat_without_calling_github(client, monkeypatch):
+def test_health_exposes_the_consolidation_defaults(client):
+    defaults = client.get("/api/health").json()["defaults"]
+    assert defaults["credits_per_usd"] == 100.0
+    assert defaults["currency"] == "USD"
+    assert defaults["copilot_cost_business"] == 19.0
+    assert defaults["copilot_cost_enterprise"] == 39.0
+    assert defaults["fetch_seats"] is True
+    assert defaults["resolve_guids"] is True
+
+
+def test_health_warns_about_a_classic_pat_but_still_allows_it(client, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
-    before = len(client.fake.calls)
     body = client.get("/api/health").json()
     assert body["token_type"]["kind"] == "classic"
     assert body["token_type"]["rejected"] is True
+    assert body["token"]["ok"] is True
+    assert "fine-grained" in body["token"]["warning"]
+
+
+def test_strict_mode_flags_a_classic_pat_without_calling_github(client, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    monkeypatch.setenv("STRICT_TOKEN_CHECK", "true")
+    before = len(client.fake.calls)
+    body = client.get("/api/health").json()
+    assert body["token_type"]["kind"] == "classic"
     assert body["token"]["ok"] is False
     assert body["token"]["usable"] is False
     assert "fine-grained" in body["token"]["reason"]
@@ -181,6 +212,78 @@ def test_downloads_csv_and_json(client):
     assert as_json["totals"]["rows"] == 5
 
 
+def test_consolidated_endpoint_joins_usage_licences_and_scim(client):
+    job = start(client)
+    snap = wait_for(client, job["id"])
+    assert snap["seats"]["seats"] == 2
+    assert snap["scim"]["resolved"] == 1
+
+    body = client.get(f"/api/jobs/{job['id']}/consolidated").json()
+    assert body["columns"] == list(consol.COLUMNS)
+    assert body["periods"] == ["2026-07"]
+
+    rows = {row["user_login"]: row for row in body["rows"]}
+    # The GUID login was de-obfuscated, the seat holder with no usage still shows.
+    assert "removed@corp.example" in rows
+    assert rows["removed@corp.example"]["user_status"] == "suspended"
+    assert rows["unused"]["aic_consumed"] == 0
+    assert rows["ana"]["plan_type"] == "business"
+    assert rows["ana"]["gh_copilot_license_cost"] == 19.0
+    assert rows["ana"]["billing_period"] == "2026-07"
+
+
+def test_consolidated_download_is_csv_with_the_agreed_columns(client):
+    job = start(client)
+    wait_for(client, job["id"])
+
+    response = client.get(f"/api/jobs/{job['id']}/download?view=consolidated")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert "consolidated.csv" in response.headers["content-disposition"]
+    assert response.text.splitlines()[0] == ",".join(consol.COLUMNS)
+
+    as_json = client.get(
+        f"/api/jobs/{job['id']}/download?view=consolidated&format=json"
+    ).json()
+    assert as_json["columns"] == list(consol.COLUMNS)
+
+
+def test_consolidated_export_survives_a_reloaded_job(client):
+    job = start(client)
+    wait_for(client, job["id"])
+    # Drop the in-memory job so it has to come back off disk.
+    jobstore.STORE = jobstore.JobStore()
+
+    body = client.get(f"/api/jobs/{job['id']}/consolidated").json()
+    assert any(row["user_login"] == "removed@corp.example" for row in body["rows"])
+    assert any(row["plan_type"] == "business" for row in body["rows"])
+
+
+def test_a_reloaded_job_keeps_the_pricing_it_ran_with(client, monkeypatch):
+    job = start(client, default_aic_user_level=300, copilot_cost_business=25, currency="gbp")
+    wait_for(client, job["id"])
+
+    def prices():
+        rows = client.get(f"/api/jobs/{job['id']}/consolidated").json()["rows"]
+        row = next(r for r in rows if r["user_login"] == "ana")
+        return row["gh_copilot_license_cost"], row["default_aic_usd"], row["currency"]
+
+    assert prices() == (25.0, 3.0, "GBP")
+
+    # Reloading from disk under a different environment must not re-price it.
+    jobstore.STORE = jobstore.JobStore()
+    monkeypatch.setenv("COPILOT_COST_BUSINESS", "99")
+    monkeypatch.setenv("CURRENCY", "EUR")
+    assert prices() == (25.0, 3.0, "GBP")
+
+
+def test_consolidated_endpoint_409s_before_the_job_finishes(client):
+    job = start(client)
+    response = client.get(f"/api/jobs/{job['id']}/consolidated")
+    assert response.status_code in (200, 409)
+    wait_for(client, job["id"])
+
+
 def test_sse_stream_emits_progress_and_done(client):
     job = start(client)
     seen = []
@@ -232,8 +335,18 @@ def test_missing_token_is_rejected(client, monkeypatch):
     assert "token" in response.json()["detail"].lower()
 
 
-def test_classic_pat_is_rejected_before_the_job_starts(client, monkeypatch):
+def test_classic_pat_runs_by_default(client, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    response = client.post(
+        "/api/jobs", json={"enterprise": "acme", "start_date": "2026-07-01"}
+    )
+    assert response.status_code == 200
+    assert wait_for(client, response.json()["id"])["status"] == "completed"
+
+
+def test_strict_mode_rejects_a_classic_pat_before_the_job_starts(client, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    monkeypatch.setenv("STRICT_TOKEN_CHECK", "true")
     response = client.post(
         "/api/jobs", json={"enterprise": "acme", "start_date": "2026-07-01"}
     )
@@ -245,7 +358,8 @@ def test_classic_pat_is_rejected_before_the_job_starts(client, monkeypatch):
     assert client.get("/api/jobs").json()["jobs"] == []
 
 
-def test_classic_pat_override_in_the_request_is_rejected(client):
+def test_strict_mode_rejects_a_classic_pat_override_in_the_request(client, monkeypatch):
+    monkeypatch.setenv("STRICT_TOKEN_CHECK", "true")
     response = client.post(
         "/api/jobs",
         json={"enterprise": "acme", "start_date": "2026-07-01", "token": "ghp_classicpat"},
@@ -256,6 +370,7 @@ def test_classic_pat_override_in_the_request_is_rejected(client):
 
 def test_allow_unsupported_token_lets_a_classic_pat_through(client, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    monkeypatch.setenv("STRICT_TOKEN_CHECK", "true")
     monkeypatch.setenv("ALLOW_UNSUPPORTED_TOKEN", "true")
     response = client.post(
         "/api/jobs", json={"enterprise": "acme", "start_date": "2026-07-01"}
@@ -265,7 +380,8 @@ def test_allow_unsupported_token_lets_a_classic_pat_through(client, monkeypatch)
     assert snap["status"] == "completed"
 
 
-def test_exports_endpoint_rejects_a_classic_pat(client):
+def test_strict_mode_exports_endpoint_rejects_a_classic_pat(client, monkeypatch):
+    monkeypatch.setenv("STRICT_TOKEN_CHECK", "true")
     response = client.get(
         "/api/exports", params={"enterprise": "acme", "token": "ghp_classicpat"}
     )

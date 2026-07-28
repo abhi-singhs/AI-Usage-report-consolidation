@@ -1,17 +1,20 @@
 # AI Credit Usage — per-day reports
 
 Pull **AI credit** usage for a GitHub Enterprise Cloud enterprise over any date range and get a
-detailed **per-day** breakdown — in a browser UI with live progress, or from the command line.
+detailed **per-day** breakdown — plus a **consolidated per-user, per-billing-month export** that
+joins that usage with Copilot licences and SCIM identities — in a browser UI with live progress,
+or from the command line.
 
 Built on the [usage report export API](https://docs.github.com/en/enterprise-cloud@latest/rest/billing/usage-reports?apiVersion=2026-03-10)
 (`report_type: ai_credit`), which is asynchronous: create an export, poll until it's ready,
 download the artifact, parse it. This tool handles that whole dance, including rate limits.
 
 ```
-┌── UI / CLI ──┐   ┌──────── engine ────────┐   ┌──── GitHub ────┐
-│ filters      │──▶│ create → poll → download│──▶│ usage reports │
-│ live progress│◀──│ parse → detect → rollup │◀──│ signed blobs  │
-└──────────────┘   └────────────────────────┘   └───────────────┘
+┌── UI / CLI ──┐   ┌───────── engine ─────────┐   ┌───── GitHub ─────┐
+│ filters      │──▶│ create → poll → download │──▶│ usage reports    │
+│ live progress│◀──│ parse → detect → rollup  │◀──│ Copilot seats    │
+└──────────────┘   │ seats + SCIM → join      │   │ enterprise SCIM  │
+                   └──────────────────────────┘   └──────────────────┘
 ```
 
 ---
@@ -42,8 +45,8 @@ Then open <http://127.0.0.1:8000>, enter the enterprise slug, pick a date range,
 
 The first three commands are one-time setup — after that, only the last one is needed to start it.
 
-> **You need a fine-grained token** (`github_pat_…`). Classic PATs and `gh auth login` tokens are
-> rejected by this API — see [Token](#token).
+> **Use a fine-grained token** (`github_pat_…`) for the billing data. One token now drives all
+> three data sources, so which type you pick is a trade-off — see [Token](#token).
 
 Useful extras on either OS:
 
@@ -62,24 +65,32 @@ To share this tool, just share the folder — all it needs is Python 3.10+ and a
 
 ## Token
 
-> **This API only accepts fine-grained tokens.** Classic PATs (`ghp_…`) and OAuth tokens
-> (`gho_…`, which is what `gh auth login` gives you) are rejected regardless of their scopes —
-> `manage_billing:enterprise` will not help. The tool checks the token type locally and refuses
-> to start rather than letting you hit a confusing 401/403.
+One token drives all three data sources, and they don't agree on what they want:
 
-**Create the token**
+| Data | Endpoint | Wants |
+| --- | --- | --- |
+| AI credit usage | `/enterprises/{ent}/settings/billing/reports` | **Fine-grained only** — classic PATs (`ghp_…`) and OAuth tokens (`gho_…`) are rejected whatever their scopes |
+| Copilot licences | `/enterprises/{ent}/copilot/billing/seats` | Fine-grained with *GitHub Copilot Business: Read-only*, or a classic PAT with `manage_billing:copilot` / `read:enterprise` |
+| Removed-user identities | `/scim/v2/enterprises/{ent}/Users/{id}` | **Classic PAT only**, with `scim:enterprise` or `admin:enterprise` |
+
+So a fine-grained token gets you usage and licences but not SCIM; a classic PAT gets you SCIM but
+not usage. Whichever you supply, **anything it cannot read degrades to blank columns plus a
+warning** — the run never fails because of it. Start with a fine-grained token; if the GUID logins
+matter more than a warning banner, swap in a classic PAT and accept that billing will refuse it.
+
+**Create the fine-grained token**
 
 1. Go to <https://github.com/settings/personal-access-tokens/new>.
 2. Set **Resource owner** to your enterprise (not your personal account).
-3. Under **Permissions → Enterprise**, grant **Enterprise billing: Read-only**.
+3. Under **Permissions → Enterprise**, grant **Enterprise billing: Read-only** and, for licence
+   columns, **GitHub Copilot Business: Read-only**.
 
 The result starts with `github_pat_`. Your account must be an **enterprise owner or billing
 manager** — without that, the token is valid but the report endpoints return 404.
 
 **Supply it** via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced →
 Token override** in the UI. The override is held in memory for the request only — never written to
-disk, never logged. `GH_TOKEN` is read as a fallback, but note that a `gh auth login` token is an
-OAuth token and will be refused.
+disk, never logged. `GH_TOKEN` is read as a fallback.
 
 Setting it in the environment instead of `.env`:
 
@@ -96,28 +107,108 @@ Detection is by prefix, before any network call:
 
 | Prefix | Type | Result |
 | --- | --- | --- |
-| `github_pat_` | Fine-grained PAT | ✅ Accepted |
-| `ghp_` | Classic PAT | ❌ Blocked with instructions |
-| `gho_` | OAuth token (`gh auth login`) | ❌ Blocked with instructions |
-| `ghr_` | GitHub App refresh token | ❌ Blocked with instructions |
-| `ghu_` / `ghs_` | GitHub App user / installation token | ⚠️ Warned, allowed to try |
-| anything else | Unrecognised | ⚠️ Warned, allowed to try |
+| `github_pat_` | Fine-grained PAT | ✅ Accepted silently |
+| `ghp_` | Classic PAT | ⚠️ Warned — billing will refuse it, SCIM needs it |
+| `gho_` | OAuth token (`gh auth login`) | ⚠️ Warned |
+| `ghr_` | GitHub App refresh token | ⚠️ Warned |
+| `ghu_` / `ghs_` | GitHub App user / installation token | ⚠️ Warned |
+| anything else | Unrecognised | ⚠️ Warned |
 
-Where it's enforced: the UI shows the type in the header badge, live under the token override
-field, and in a banner; `POST /api/jobs` and `GET /api/exports` return `400` before any job is
-queued; the CLI exits `2`; and `engine.collect()` re-checks as a backstop. `/api/health` reports
-the type without spending an API call on a token that cannot work.
+The type is surfaced everywhere: the UI header badge, live under the token override field, a
+banner, the job's warnings, and the CLI's stderr. `/api/health` reports it without spending an API
+call.
 
-If GitHub ever starts accepting other token types, set `ALLOW_UNSUPPORTED_TOKEN=true` (or pass
-`--allow-unsupported-token`) to skip the local check and let the API decide.
+Set `STRICT_TOKEN_CHECK=true` (or pass `--strict-token-check`) to turn the warning back into a hard
+block: `POST /api/jobs` and `GET /api/exports` then return `400` before any job is queued and the
+CLI exits `2`. `ALLOW_UNSUPPORTED_TOKEN=true` (or `--allow-unsupported-token`) is the per-run
+escape hatch out of strict mode.
 
 For a `ghe.com` tenant, set `GITHUB_API_URL=https://api.SUBDOMAIN.ghe.com`.
+
+## Consolidated per-user export
+
+The usage report tells you how many credits were spent and by whom; it says nothing about who holds
+a Copilot licence, what it costs, or what happened to the people who have left. The consolidated
+export fills that in: **one row per user per billing month**, covering the *union* of everyone with
+a licence and everyone with usage — so zero-usage seats and removed users are both visible.
+
+### Removed EMU users and GUID logins
+
+When an Enterprise Managed User is suspended or deleted, GitHub obfuscates their handle. The usage
+report then carries an opaque SCIM GUID where a login used to be, and the same person shows up as a
+login in one month and a GUID in the next — which is exactly what breaks consolidation.
+
+Every GUID-shaped user value is looked up once against
+[`GET /scim/v2/enterprises/{enterprise}/Users/{scim_user_id}`](https://docs.github.com/en/enterprise-cloud@latest/rest/enterprise-admin/scim?apiVersion=2026-03-10#get-scim-provisioning-information-for-an-enterprise-user)
+and cached in memory and under `out/cache/scim/` (for `SCIM_CACHE_TTL` seconds — account state is
+live data, so unlike report rows it expires), so a multi-month range or a repeat run costs nothing
+extra. The resolved `userName` becomes the login, and `active` plus `meta.lastModified` become
+`user_status`, `account_state` and `user_revoked_date`.
+
+If the resolved identity still matches a live Copilot seat, the export uses that seat's **real
+GitHub handle** instead of the SCIM `userName` — EMU logins are the `userName` normalised and
+suffixed with the enterprise short code (`mona.lisa@corp.com` → `monalisa_acme`), so the two never
+match exactly. That fuzzy match is used *only* for values that cannot be a GitHub login (a SCIM
+identity, or a report whose user column holds emails), never to match one live login against
+another, and a fuzzy key claimed by two different seats is discarded rather than guessed at — so
+usage can't be billed to the wrong person. A user seen both ways in one range — as a GUID in the
+month they left, as their login before that — merges into a single identity.
+
+Failure modes, none of which fail the run:
+
+| What happened | Result |
+| --- | --- |
+| SCIM record is gone (`404`) | GUID kept as `user_login`, `account_state = deleted` |
+| Token cannot read SCIM (`401`/`403`) | Resolution stops after the first attempt, one warning, GUIDs kept as-is |
+| Copilot seats unreadable | Licence columns blank, `seat_status = no_seat`, one warning |
+
+### Columns
+
+| Column | Source |
+| --- | --- |
+| `user_login` | Copilot seat login, else the usage report's user column; GUIDs replaced by the SCIM identity |
+| `license_assigned_date` | Seat `created_at` |
+| `gh_copilot_license_cost` | Configured price for the seat's `plan_type` |
+| `default_aic_user_level` | `DEFAULT_AIC_USER_LEVEL` (credits/user/month) |
+| `aic_billing_dollar_assigned` | `AIC_BILLING_DOLLAR_ASSIGNED`, defaulting to `default_aic_usd` |
+| `aic_consumed` | Credits summed for that user in that month |
+| `user_status` | `active` / `suspended` / `removed` / `unknown` |
+| `user_revoked_date` | Seat `pending_cancellation_date`, else SCIM `meta.lastModified` once inactive |
+| `plan_type` | Seat `plan_type` |
+| `seat_status` | `active` / `pending_cancellation` / `no_seat` |
+| `assigned_via` | `team:<name>`, `organization:<login>` or `manual` |
+| `last_activity_at` | Seat `last_activity_at` |
+| `github_user_id` | Seat `assignee.id` |
+| `account_state` | `provisioned` / `suspended` / `deleted` / `unknown` |
+| `default_aic_usd` | `default_aic_user_level ÷ CREDITS_PER_USD` |
+| `aic_consumed_usd` | `aic_consumed ÷ CREDITS_PER_USD` |
+| `currency` | `CURRENCY` |
+| `billing_period` | `YYYY-MM` |
+
+Credits convert at **100 credits to the dollar** by default (`CREDITS_PER_USD`). Seat prices default
+to $19 for `business` and $39 for `enterprise`.
+
+> **Licences are a snapshot.** GitHub exposes no historical seat API, so the licence columns
+> describe *today's* assignments for every billing period in the range.
+
+**Where to get it**
+
+| Surface | How |
+| --- | --- |
+| UI | The **Licences & AI credits per user** card, with *Download consolidated CSV / JSON* |
+| CLI | `--consolidated` (with `--format csv\|json\|table`) |
+| HTTP | `GET /api/jobs/{id}/consolidated`, or `GET /api/jobs/{id}/download?view=consolidated` |
+
+```bash
+.venv/bin/python -m app.cli -e ACME -s 2026-06-01 --end 2026-07-31 \
+  --consolidated --format csv --default-aic-level 300 --out out/consolidated.csv
+```
 
 ## The UI
 
 **Filters** — enterprise slug, start/end date (plus last 7/30/90 days, this month, last month
-presets), collection mode, concurrency, and toggles for reusing existing exports and the local
-cache.
+presets), collection mode, concurrency, toggles for reusing existing exports, the local cache,
+Copilot licence lookup and SCIM GUID resolution, and pricing overrides under **Advanced**.
 
 **Progress** — a live SSE stream drives the progress bar, current phase, a per-day cell grid in
 per-day mode, a rate-limit meter (remaining budget, reset countdown, active pauses, retry count)
@@ -126,6 +217,10 @@ and a running activity log. **Cancel** stops a run mid-flight.
 **Results** — totals, a per-day bar chart, a per-day table, a group-by selector across every
 dimension found in the report (organization, repository, user, model, product, cost center, …),
 per-column filters, and CSV/JSON downloads of either the rollup or the raw rows.
+
+**Licences & AI credits per user** — the consolidated table, with counts of users, billing periods,
+licence matches and resolved GUIDs, a preview of the first 200 rows and CSV/JSON downloads of all
+of them. Active column filters apply here too.
 
 ## The CLI
 
@@ -147,6 +242,10 @@ Same setup as above, then call the venv's Python directly — no activation need
 
 # raw report rows, unaggregated
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --raw --format csv --out out/raw.csv
+
+# consolidated per-user, per-month licence + credit export
+.venv/bin/python -m app.cli -e ACME -s 2026-06-01 --end 2026-07-31 \
+  --consolidated --format csv --default-aic-level 300 --out out/consolidated.csv
 ```
 
 The same commands on Windows — everything after the interpreter is identical; only line
@@ -167,7 +266,15 @@ continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
 | `--format` | `table` (default), `csv`, `json` |
 | `-o, --out` | Write to a file instead of stdout |
 | `--raw` | Emit the raw report rows instead of the rollup |
+| `--consolidated` | Emit the per-user, per-billing-month licence + AI credit table |
+| `--no-seats` | Skip the Copilot licence lookup |
+| `--no-resolve-guids` | Leave obfuscated GUID logins unresolved (skip SCIM) |
+| `--default-aic-level` | Monthly AI credit allowance per user |
+| `--aic-dollar-assigned` | Dollar budget assigned per user |
+| `--copilot-cost-business` / `--copilot-cost-enterprise` | Monthly seat prices |
+| `--credits-per-usd` / `--currency` | Conversion rate and currency label |
 | `--no-reuse` / `--no-cache` | Always create a fresh export / ignore the local cache |
+| `--strict-token-check` | Refuse to run unless the token is fine-grained |
 | `--allow-unsupported-token` | Skip the fine-grained token check and try anyway |
 | `-q, --quiet` | Silence progress output |
 
@@ -213,7 +320,7 @@ All optional except the token; see `.env.example`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GITHUB_TOKEN` | — | **Fine-grained** token (`github_pat_…`) for an enterprise admin / billing manager |
+| `GITHUB_TOKEN` | — | Token for an enterprise admin / billing manager — see [Token](#token) |
 | `GITHUB_API_URL` | `https://api.github.com` | API base (change for `ghe.com`) |
 | `ENTERPRISE` | — | Pre-fills the slug in the UI |
 | `MAX_CONCURRENCY` | `2` | Parallel daily exports |
@@ -225,8 +332,17 @@ All optional except the token; see `.env.example`.
 | `MAX_RETRIES` | `6` | Retry budget per request |
 | `HTTP_TIMEOUT` | `60` | Per-request timeout (seconds) |
 | `REUSE_EXISTING` | `true` | Reuse matching completed exports |
-| `CACHE_ENABLED` | `true` | Cache downloaded rows in `out/cache/` |
-| `ALLOW_UNSUPPORTED_TOKEN` | `false` | Skip the fine-grained token check |
+| `CACHE_ENABLED` | `true` | Cache downloaded rows in `out/cache/` and SCIM lookups in `out/cache/scim/` |
+| `STRICT_TOKEN_CHECK` | `false` | Refuse to run unless the token is fine-grained |
+| `ALLOW_UNSUPPORTED_TOKEN` | `!STRICT_TOKEN_CHECK` | Escape hatch out of strict mode |
+| `FETCH_SEATS` | `true` | Fetch Copilot licence assignments |
+| `RESOLVE_GUIDS` | `true` | Resolve removed-user GUIDs through SCIM |
+| `SCIM_CACHE_TTL` | `86400` | Seconds a cached SCIM lookup stays valid; `0` disables it |
+| `CREDITS_PER_USD` | `100` | AI credits per unit of currency |
+| `CURRENCY` | `USD` | Currency label in the consolidated export |
+| `DEFAULT_AIC_USER_LEVEL` | `0` | Monthly AI credit allowance per user |
+| `AIC_BILLING_DOLLAR_ASSIGNED` | derived | Dollar budget per user; defaults to the allowance in money |
+| `COPILOT_COST_BUSINESS` / `COPILOT_COST_ENTERPRISE` | `19` / `39` | Monthly seat prices by `plan_type` |
 
 ## HTTP API
 
@@ -243,7 +359,8 @@ The UI is a thin client over these endpoints, so you can script against them too
 | `GET` | `/api/jobs/{id}/events` | Server-sent progress events |
 | `POST` | `/api/jobs/{id}/cancel` | Cancel a running job |
 | `GET` | `/api/jobs/{id}/result` | Aggregated result (`group_by`, `filter_<column>`) |
-| `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true` for unaggregated rows |
+| `GET` | `/api/jobs/{id}/consolidated` | Per-user, per-billing-month table (`filter_<column>`) |
+| `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true` for unaggregated rows, `view=consolidated` for the per-user table |
 
 ```bash
 curl -s -X POST localhost:8000/api/jobs -H 'Content-Type: application/json' \
@@ -263,12 +380,15 @@ unexpected schema is visible rather than silently dropped.
 
 ```
 app/
-  config.py         settings, date validation
+  config.py         settings, pricing, date validation
   ratelimit.py      pacing, primary/secondary limits, backoff
   github_client.py  async HTTP client, retries, artifact downloads
   reports.py        create/reuse/poll/download/parse + disk cache
-  engine.py         range vs per-day orchestration
+  scim.py           GUID detection and SCIM identity lookup + cache
+  seats.py          Copilot licence assignments
+  engine.py         range vs per-day orchestration, seats + SCIM enrichment
   aggregate.py      schema detection, filters, per-day rollup
+  consolidate.py    per-user, per-billing-month join and CSV
   jobs.py           job store, progress bus, persistence
   main.py           FastAPI routes + SSE
   cli.py            headless entry point
@@ -287,22 +407,27 @@ out/                results, cache and job snapshots (gitignored)
 .venv\Scripts\python -m pytest         # Windows
 ```
 
-The suite runs the whole stack against an `httpx.MockTransport` fake of the usage report API —
-covering pacing and backoff, `retry-after` handling, polling, failed exports, the per-day fallback,
-gzip/zip/CSV/JSON/JSONL parsing, aggregation, the HTTP API, SSE and the CLI. No network access and
-no token needed.
+The suite runs the whole stack against an `httpx.MockTransport` fake of the usage report, Copilot
+seats and enterprise SCIM APIs — covering pacing and backoff, `retry-after` handling, polling,
+failed exports, the per-day fallback, gzip/zip/CSV/JSON/JSONL parsing, aggregation, GUID detection
+and resolution, seat pagination, permission-failure degradation, the per-user join and its column
+order, the HTTP API, SSE and the CLI. No network access and no token needed.
 
 ## Troubleshooting
 
 | Symptom | Likely cause |
 | --- | --- |
-| `only accepts fine-grained tokens` | You're using a classic PAT or a `gh auth login` token. Create a fine-grained one — see [Token](#token). |
+| `only accepts fine-grained tokens` | `STRICT_TOKEN_CHECK` is on and the token is a classic PAT or a `gh auth login` token. Create a fine-grained one — see [Token](#token). |
 | `401 Unauthorized` | Token expired, or it's not fine-grained. |
 | `403 Forbidden` | The account isn't an enterprise admin / billing manager, or the token lacks *Enterprise billing* (read). |
 | `404 Not Found` | Wrong enterprise **slug** — use the value from `github.com/enterprises/<slug>`, not the display name. A fine-grained token whose **resource owner** isn't this enterprise also gives 404. |
 | `still processing after 900s` | Long range on a large enterprise. Raise `POLL_TIMEOUT` or split the range. |
 | No rows returned | No AI credit usage in that window, or the range predates AI credit billing. |
 | "Falling back to per-day exports" | Expected — the range export had no usable per-row date. |
+| "Copilot seat data unavailable" | The token cannot read `/enterprises/{ent}/copilot/billing/seats`. Grant *GitHub Copilot Business: Read-only*, or set `FETCH_SEATS=false` to stop asking. |
+| "Could not resolve … via SCIM" | SCIM wants a **classic** PAT with `scim:enterprise`. Either swap the token or accept GUID logins (`RESOLVE_GUIDS=false`). |
+| GUID logins still in the export | The SCIM record was deleted outright (`account_state = deleted`) — there is nothing left to resolve to. |
+| Licence columns look stale | They are a current snapshot; GitHub has no historical seat API. |
 | Run feels slow | That's the rate limiter pacing export creation. Raise `MAX_CONCURRENCY`, or keep `REUSE_EXISTING`/`CACHE_ENABLED` on for repeat runs. |
 
 ### Windows specifics

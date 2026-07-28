@@ -60,15 +60,39 @@
         <label class="check"><input type="checkbox" id="cache_enabled" checked /> Use local cache</label>
       </div>
 
+      <div class="row checks">
+        <label class="check"><input type="checkbox" id="fetch_seats" checked /> Include Copilot licences</label>
+        <label class="check"><input type="checkbox" id="resolve_guids" checked /> Resolve removed users via SCIM</label>
+      </div>
+
       <details class="advanced">
         <summary>Advanced</summary>
         <label>API base URL <input id="api_url" placeholder="https://api.github.com" autocomplete="off" /></label>
         <label>Token override
           <input type="password" id="token" placeholder="leave blank to use .env / GITHUB_TOKEN" autocomplete="off" />
-          <small>Must be a <strong>fine-grained</strong> token (<code>github_pat_&hellip;</code>) &mdash;
-            classic PATs are rejected by this API. Kept in memory only, never written to disk or logged.</small>
+          <small>A <strong>fine-grained</strong> token (<code>github_pat_&hellip;</code>) is what the billing
+            API wants; the enterprise SCIM API needs a classic PAT with <code>scim:enterprise</code>.
+            Kept in memory only, never written to disk or logged.</small>
         </label>
         <div id="token-type" class="token-type" hidden></div>
+
+        <h3 class="subhead">Consolidated export</h3>
+        <div class="row">
+          <label>Default AI credits / user / month
+            <input type="number" id="default_aic_user_level" min="0" step="1" placeholder="0" />
+          </label>
+          <label>Dollar budget assigned / user
+            <input type="number" id="aic_billing_dollar_assigned" min="0" step="0.01" placeholder="from the allowance" />
+          </label>
+        </div>
+        <div class="row">
+          <label>Business seat cost <input type="number" id="copilot_cost_business" min="0" step="0.01" placeholder="19" /></label>
+          <label>Enterprise seat cost <input type="number" id="copilot_cost_enterprise" min="0" step="0.01" placeholder="39" /></label>
+        </div>
+        <div class="row">
+          <label>AI credits per dollar <input type="number" id="credits_per_usd" min="1" step="1" placeholder="100" /></label>
+          <label>Currency <input id="currency" maxlength="8" placeholder="USD" autocomplete="off" /></label>
+        </div>
       </details>
 
       <div id="plan-hint" class="hint"></div>
@@ -138,6 +162,27 @@
     <details><summary>Detected schema &amp; exports</summary>
       <pre id="schema-dump"></pre>
     </details>
+  </section>
+
+  <!-- ---------------- consolidated ---------------- -->
+  <section class="card" id="consolidated" hidden>
+    <h2>Licences &amp; AI credits per user</h2>
+    <p class="hint">
+      One row per user per billing month, joining the usage report with Copilot licence
+      assignments and SCIM identities. Removed Enterprise Managed Users show up in the report as a
+      GUID; those are resolved back to a real identity here. Licence columns are a
+      <strong>current</strong> snapshot &mdash; GitHub exposes no historical seat data.
+    </p>
+    <div id="consolidated-warnings"></div>
+    <div class="totals" id="consolidated-totals"></div>
+    <div class="tablewrap">
+      <table id="consolidated-table"><thead></thead><tbody></tbody></table>
+    </div>
+    <div id="consolidated-more" class="hint"></div>
+    <div class="downloads">
+      <a id="dl-consolidated-csv" class="btn" download>Download consolidated CSV</a>
+      <a id="dl-consolidated-json" class="btn ghost" download>Download consolidated JSON</a>
+    </div>
   </section>
 </main>
 

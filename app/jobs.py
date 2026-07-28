@@ -11,8 +11,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import aggregate as agg
+from . import consolidate as consol
 from .config import OUT_DIR, Settings, day_count, ensure_dirs, validate_enterprise, validate_range
 from .engine import Cancelled, CollectResult, collect
+from .scim import ScimUser
+from .seats import SeatCollection
 
 JOBS_DIR = OUT_DIR / "jobs"
 MAX_LOG = 500
@@ -40,6 +43,7 @@ class Job:
 
     result: CollectResult | None = field(default=None, repr=False)
     schema: agg.Schema | None = field(default=None, repr=False)
+    settings: Settings | None = field(default=None, repr=False)
     task: asyncio.Task | None = field(default=None, repr=False)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     subscribers: list[asyncio.Queue] = field(default_factory=list, repr=False)
@@ -76,6 +80,8 @@ class Job:
             "days": self.days,
             "row_count": len(self.result.rows) if self.result else 0,
             "schema": self.schema.as_dict() if self.schema else None,
+            "seats": self.result.seats.summary() if self.result else {},
+            "scim": self.result.scim_summary if self.result else {},
             "log": list(self.log),
         }
 
@@ -135,6 +141,13 @@ class JobStore:
                         "snapshot": job.snapshot(),
                         "headers": job.result.headers,
                         "rows": job.result.rows,
+                        "seats": job.result.seats.as_dict(),
+                        "scim_users": {
+                            guid: user.as_dict()
+                            for guid, user in job.result.scim_users.items()
+                        },
+                        "scim_summary": job.result.scim_summary,
+                        "pricing": (job.settings or Settings.from_env()).pricing(),
                     }
                 )
             )
@@ -170,9 +183,17 @@ class JobStore:
             start_date=job.params.get("start_date", ""),
             end_date=job.params.get("end_date", ""),
             mode_used=job.mode_used or "range",
+            seats=SeatCollection.from_dict(payload.get("seats")),
+            scim_users={
+                guid: ScimUser.from_dict(data)
+                for guid, data in (payload.get("scim_users") or {}).items()
+                if isinstance(data, dict)
+            },
+            scim_summary=payload.get("scim_summary") or {},
         )
         job.schema = agg.detect_schema(rows, headers)
         job.result.schema = job.schema
+        job.settings = Settings.from_env().with_pricing(payload.get("pricing"))
         self.jobs[job_id] = job
         self.order.append(job_id)
         return job
@@ -190,6 +211,8 @@ _PHASE_LABELS = {
     "starting": "Starting",
     "range_export": "Building range export",
     "per_day": "Requesting daily exports",
+    "seats": "Fetching Copilot licences",
+    "scim": "Resolving obfuscated logins",
     "aggregating": "Aggregating",
 }
 
@@ -231,6 +254,20 @@ def _make_emitter(job: Job):
                 "warn",
                 f"Falling back to {payload.get('days')} daily exports: {payload.get('reason')}",
             )
+        elif kind == "seats_done":
+            job.add_log("info", f"Read {payload.get('seats')} Copilot licence assignment(s)")
+        elif kind == "seats_error":
+            job.add_log("warn", str(payload.get("message")))
+        elif kind == "scim_progress":
+            job.message = f"Resolving logins ({payload.get('completed')}/{payload.get('total')})"
+        elif kind == "scim_done":
+            job.add_log(
+                "info",
+                f"Resolved {payload.get('resolved')}/{payload.get('guids')} obfuscated login(s) "
+                f"({payload.get('cache_hits')} from cache)",
+            )
+        elif kind == "scim_error":
+            job.add_log("warn", str(payload.get("message")))
         elif kind == "day_start":
             job.days[str(payload.get("date"))] = "running"
         elif kind == "day_done":
@@ -322,6 +359,7 @@ def start_job(settings: Settings, params: dict[str, Any]) -> Job:
         "reuse_existing": settings.reuse_existing,
     }
     job = STORE.create(clean)
+    job.settings = settings
     job.total = 1 if clean["mode"] != "per-day" else clean["days"]
     job.task = asyncio.create_task(_run(job, settings))
     return job
@@ -355,3 +393,24 @@ def result_for(job: Job, *, group_by=None, filters=None) -> dict[str, Any]:
     out["end_date"] = job.params.get("end_date")
     out["values"] = agg.distinct_values(job.result.rows, schema.dimensions)
     return out
+
+
+def consolidated_for(
+    job: Job, *, filters=None, settings: Settings | None = None
+) -> consol.ConsolidatedReport:
+    """Build the per-user, per-billing-month table for a finished job."""
+    if job.result is None:
+        return consol.ConsolidatedReport()
+    active = settings or job.settings or Settings.from_env()
+    schema = job.schema or agg.detect_schema(job.result.rows, job.result.headers)
+    report = consol.consolidate(
+        job.result.rows,
+        schema,
+        active,
+        seats=job.result.seats,
+        scim_users=job.result.scim_users,
+        start_date=job.params.get("start_date"),
+        end_date=job.params.get("end_date"),
+        filters=filters,
+    )
+    return report

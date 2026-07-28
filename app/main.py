@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import aggregate as agg
+from . import consolidate as consol
 from . import jobs as jobstore
 from .config import ConfigError, Settings, ensure_dirs, today_utc
 from .github_client import GitHubClient, GitHubError, check_token
@@ -45,6 +46,14 @@ def merged_settings(payload: dict[str, Any] | None = None) -> Settings:
         reuse_existing=payload.get("reuse_existing"),
         cache_enabled=payload.get("cache_enabled"),
         send_email=payload.get("send_email"),
+        fetch_seats=payload.get("fetch_seats"),
+        resolve_guids=payload.get("resolve_guids"),
+        default_aic_user_level=payload.get("default_aic_user_level"),
+        aic_billing_dollar_assigned=payload.get("aic_billing_dollar_assigned"),
+        copilot_cost_business=payload.get("copilot_cost_business"),
+        copilot_cost_enterprise=payload.get("copilot_cost_enterprise"),
+        credits_per_usd=payload.get("credits_per_usd"),
+        currency=payload.get("currency"),
     )
 
 
@@ -59,6 +68,14 @@ class JobRequest(BaseModel):
     reuse_existing: bool | None = None
     cache_enabled: bool | None = None
     send_email: bool | None = None
+    fetch_seats: bool | None = None
+    resolve_guids: bool | None = None
+    default_aic_user_level: float | None = None
+    aic_billing_dollar_assigned: float | None = None
+    copilot_cost_business: float | None = None
+    copilot_cost_enterprise: float | None = None
+    credits_per_usd: float | None = None
+    currency: str | None = None
 
 
 @app.exception_handler(ConfigError)
@@ -94,6 +111,14 @@ async def health() -> dict[str, Any]:
             "reuse_existing": settings.reuse_existing,
             "cache_enabled": settings.cache_enabled,
             "poll_timeout": settings.poll_timeout,
+            "fetch_seats": settings.fetch_seats,
+            "resolve_guids": settings.resolve_guids,
+            "credits_per_usd": settings.credits_per_usd,
+            "currency": settings.currency,
+            "default_aic_user_level": settings.default_aic_user_level,
+            "aic_billing_dollar_assigned": settings.aic_dollar_assigned,
+            "copilot_cost_business": settings.copilot_cost_business,
+            "copilot_cost_enterprise": settings.copilot_cost_enterprise,
         },
     }
 
@@ -236,6 +261,21 @@ async def result(
     return jobstore.result_for(job, group_by=groups, filters=_parse_filters(request))
 
 
+@app.get("/api/jobs/{job_id}/consolidated")
+async def consolidated(job_id: str, request: Request) -> dict[str, Any]:
+    """Per-user, per-billing-month view joining usage, licences and SCIM identities."""
+    job = _job_or_404(job_id)
+    if job.result is None:
+        raise HTTPException(status_code=409, detail=f"Job is {job.status}; no result yet")
+    report = jobstore.consolidated_for(job, filters=_parse_filters(request))
+    return {
+        **report.as_dict(),
+        "enterprise": job.params.get("enterprise"),
+        "start_date": job.params.get("start_date"),
+        "end_date": job.params.get("end_date"),
+    }
+
+
 @app.get("/api/jobs/{job_id}/download")
 async def download(
     job_id: str,
@@ -243,6 +283,7 @@ async def download(
     fmt: str = Query(default="csv", alias="format"),
     group_by: str | None = None,
     raw: bool = False,
+    view: str = Query(default="rollup", description="rollup | consolidated"),
 ):
     job = _job_or_404(job_id)
     if job.result is None:
@@ -251,6 +292,15 @@ async def download(
     groups = [g.strip() for g in (group_by or "").split(",") if g.strip()]
     filters = _parse_filters(request)
     stem = f"ai-credits-{job.params.get('enterprise')}-{job.params.get('start_date')}_{job.params.get('end_date')}"
+
+    if view == "consolidated" or fmt == "consolidated":
+        report = jobstore.consolidated_for(job, filters=filters)
+        if fmt == "json":
+            return JSONResponse(
+                content=report.as_dict(),
+                headers={"Content-Disposition": f'attachment; filename="{stem}-consolidated.json"'},
+            )
+        return _csv_response(consol.to_csv(report.rows), f"{stem}-consolidated.csv")
 
     if raw:
         rows = agg.apply_filters(job.result.rows, filters)

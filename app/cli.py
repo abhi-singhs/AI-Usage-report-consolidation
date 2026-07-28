@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import aggregate as agg
+from . import consolidate as consol
 from .config import (
     FINE_GRAINED_HELP,
     ConfigError,
@@ -43,12 +44,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", choices=("table", "csv", "json"), default="table")
     parser.add_argument("--out", "-o", help="Write output to this file instead of stdout")
     parser.add_argument("--raw", action="store_true", help="Emit raw rows instead of the rollup")
+    parser.add_argument(
+        "--consolidated",
+        action="store_true",
+        help="Emit the per-user, per-billing-month licence + AI credit table",
+    )
     parser.add_argument("--token", help="GitHub token (defaults to GITHUB_TOKEN / .env)")
     parser.add_argument(
         "--allow-unsupported-token",
         action="store_true",
         help="Try even if the token is not fine-grained (the API will likely reject it)",
     )
+    parser.add_argument(
+        "--strict-token-check",
+        action="store_true",
+        help="Refuse to run unless the token is fine-grained",
+    )
+    parser.add_argument("--no-seats", action="store_true", help="Skip the Copilot seats lookup")
+    parser.add_argument(
+        "--no-resolve-guids",
+        action="store_true",
+        help="Leave obfuscated GUID logins unresolved (skip SCIM lookups)",
+    )
+    parser.add_argument(
+        "--default-aic-level",
+        type=float,
+        help="Monthly AI credit allowance per user (drives default_aic_usd)",
+    )
+    parser.add_argument(
+        "--aic-dollar-assigned",
+        type=float,
+        help="Dollar budget assigned per user (defaults to the allowance in dollars)",
+    )
+    parser.add_argument("--copilot-cost-business", type=float, help="Monthly cost of a Business seat")
+    parser.add_argument(
+        "--copilot-cost-enterprise", type=float, help="Monthly cost of an Enterprise seat"
+    )
+    parser.add_argument("--credits-per-usd", type=float, help="AI credits per US dollar (default 100)")
+    parser.add_argument("--currency", help="Currency label for the consolidated export")
     parser.add_argument("--api-url", help="API base URL (defaults to GITHUB_API_URL)")
     parser.add_argument("--no-reuse", action="store_true", help="Never reuse existing exports")
     parser.add_argument("--no-cache", action="store_true", help="Ignore the local cache")
@@ -106,6 +139,36 @@ def render_table(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_consolidated(rows: list[dict[str, Any]]) -> str:
+    """A readable subset of the consolidated table for terminal output."""
+    columns = (
+        "billing_period",
+        "user_login",
+        "plan_type",
+        "seat_status",
+        "user_status",
+        "aic_consumed",
+        "aic_consumed_usd",
+    )
+    table = [[c for c in columns]]
+    for row in rows:
+        table.append(["" if row.get(c) is None else str(row.get(c)) for c in columns])
+    if len(table) == 1:
+        return "no consolidated rows"
+
+    widths = [max(len(r[i]) for r in table) for i in range(len(columns))]
+    lines = []
+    for index, row in enumerate(table):
+        cells = [
+            cell.rjust(widths[i]) if i >= 5 else cell.ljust(widths[i])
+            for i, cell in enumerate(row)
+        ]
+        lines.append("  ".join(cells).rstrip())
+        if index == 0:
+            lines.append("  ".join("-" * w for w in widths))
+    return "\n".join(lines)
+
+
 async def run(args: argparse.Namespace) -> int:
     ensure_dirs()
     settings = Settings.from_env().merge(
@@ -115,7 +178,17 @@ async def run(args: argparse.Namespace) -> int:
         reuse_existing=False if args.no_reuse else None,
         cache_enabled=False if args.no_cache else None,
         send_email=True if args.send_email else None,
-        allow_unsupported_token=True if args.allow_unsupported_token else None,
+        allow_unsupported_token=(
+            False if args.strict_token_check else (True if args.allow_unsupported_token else None)
+        ),
+        fetch_seats=False if args.no_seats else None,
+        resolve_guids=False if args.no_resolve_guids else None,
+        default_aic_user_level=args.default_aic_level,
+        aic_billing_dollar_assigned=args.aic_dollar_assigned,
+        copilot_cost_business=args.copilot_cost_business,
+        copilot_cost_enterprise=args.copilot_cost_enterprise,
+        credits_per_usd=args.credits_per_usd,
+        currency=args.currency,
     )
     if not settings.token:
         print("error: no GitHub token. Set GITHUB_TOKEN, use .env, or pass --token.", file=sys.stderr)
@@ -191,7 +264,26 @@ async def run(args: argparse.Namespace) -> int:
     result["start_date"] = collected.start_date
     result["end_date"] = collected.end_date
 
-    if args.raw:
+    if args.consolidated:
+        report = consol.consolidate(
+            collected.rows,
+            collected.schema,
+            settings,
+            seats=collected.seats,
+            scim_users=collected.scim_users,
+            start_date=collected.start_date,
+            end_date=collected.end_date,
+            filters=filters,
+        )
+        for warning in report.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        if args.format == "json":
+            output = json.dumps(report.as_dict(), indent=2, default=str)
+        elif args.format == "csv":
+            output = consol.to_csv(report.rows)
+        else:
+            output = render_consolidated(report.rows)
+    elif args.raw:
         rows = agg.apply_filters(collected.rows, filters)
         output = (
             json.dumps({"headers": collected.headers, "rows": rows}, indent=2, default=str)

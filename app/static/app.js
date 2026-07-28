@@ -7,6 +7,7 @@ const state = {
   jobId: null,
   source: null,
   result: null,
+  consolidated: null,
   filters: {},
   groupBy: [],
   token: '',
@@ -27,6 +28,17 @@ function setError(msg) {
   const el = $('form-error');
   el.textContent = msg || '';
   el.hidden = !msg;
+}
+
+function setPlaceholder(id, value) {
+  if (value !== null && value !== undefined && value !== '') $(id).placeholder = String(value);
+}
+
+function numberField(id) {
+  const raw = $(id).value.trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
 }
 
 async function api(path, options) {
@@ -71,6 +83,14 @@ async function loadHealth() {
       $('max_concurrency').value = h.defaults.max_concurrency;
       $('reuse_existing').checked = h.defaults.reuse_existing;
       $('cache_enabled').checked = h.defaults.cache_enabled;
+      $('fetch_seats').checked = h.defaults.fetch_seats !== false;
+      $('resolve_guids').checked = h.defaults.resolve_guids !== false;
+      setPlaceholder('default_aic_user_level', h.defaults.default_aic_user_level);
+      setPlaceholder('aic_billing_dollar_assigned', h.defaults.aic_billing_dollar_assigned);
+      setPlaceholder('copilot_cost_business', h.defaults.copilot_cost_business);
+      setPlaceholder('copilot_cost_enterprise', h.defaults.copilot_cost_enterprise);
+      setPlaceholder('credits_per_usd', h.defaults.credits_per_usd);
+      setPlaceholder('currency', h.defaults.currency);
     }
     $('end_date').max = h.today;
     $('start_date').max = h.today;
@@ -189,7 +209,21 @@ async function runJob(event) {
     max_concurrency: parseInt($('max_concurrency').value, 10) || 2,
     reuse_existing: $('reuse_existing').checked,
     cache_enabled: $('cache_enabled').checked,
+    fetch_seats: $('fetch_seats').checked,
+    resolve_guids: $('resolve_guids').checked,
   };
+  for (const id of [
+    'default_aic_user_level',
+    'aic_billing_dollar_assigned',
+    'copilot_cost_business',
+    'copilot_cost_enterprise',
+    'credits_per_usd',
+  ]) {
+    const value = numberField(id);
+    if (value !== null) payload[id] = value;
+  }
+  const currency = $('currency').value.trim();
+  if (currency) payload.currency = currency;
   if (state.token) payload.token = state.token;
   const apiUrl = $('api_url').value.trim();
   if (apiUrl) payload.api_url = apiUrl;
@@ -338,6 +372,76 @@ async function loadResult() {
   const data = await api(`/api/jobs/${state.jobId}/result?${params.toString()}`);
   state.result = data;
   renderResult(data);
+  loadConsolidated().catch((err) => setError(err.message));
+}
+
+const CONSOLIDATED_PREVIEW = 200;
+
+async function loadConsolidated() {
+  if (!state.jobId) return;
+  const params = viewQuery();
+  params.delete('group_by');
+  const data = await api(`/api/jobs/${state.jobId}/consolidated?${params.toString()}`);
+  state.consolidated = data;
+  renderConsolidated(data);
+}
+
+function renderConsolidated(data) {
+  $('consolidated').hidden = false;
+
+  $('consolidated-warnings').innerHTML = (data.warnings || [])
+    .map((w) => `<div class="banner warn">${escapeHtml(w)}</div>`)
+    .join('');
+
+  const rows = data.rows || [];
+  const consumed = rows.reduce((sum, r) => sum + (Number(r.aic_consumed) || 0), 0);
+  $('consolidated-totals').innerHTML = [
+    tile(fmt(data.users), 'users'),
+    tile(String((data.periods || []).length), 'billing periods'),
+    tile(fmt(data.seats_matched), 'with a licence'),
+    tile(fmt(data.resolved_guids), 'GUIDs resolved'),
+    tile(fmt(consumed), 'credits consumed'),
+  ].join('');
+
+  const columns = data.columns || [];
+  const numeric = new Set([
+    'gh_copilot_license_cost',
+    'default_aic_user_level',
+    'aic_billing_dollar_assigned',
+    'aic_consumed',
+    'default_aic_usd',
+    'aic_consumed_usd',
+    'github_user_id',
+  ]);
+
+  $('consolidated-table').tHead.innerHTML =
+    `<tr>${columns
+      .map((c) => `<th class="${numeric.has(c) ? 'num' : ''}">${escapeHtml(c)}</th>`)
+      .join('')}</tr>`;
+
+  const shown = rows.slice(0, CONSOLIDATED_PREVIEW);
+  $('consolidated-table').tBodies[0].innerHTML = shown
+    .map((row) => {
+      const cells = columns.map((c) => {
+        const value = row[c];
+        const text = value === null || value === undefined ? '' : String(value);
+        return `<td class="${numeric.has(c) ? 'num' : ''}">${escapeHtml(text)}</td>`;
+      });
+      return `<tr>${cells.join('')}</tr>`;
+    })
+    .join('') || `<tr><td colspan="${columns.length}">No users for this view.</td></tr>`;
+
+  $('consolidated-more').textContent =
+    rows.length > shown.length
+      ? `Showing the first ${shown.length} of ${rows.length} rows - download the CSV for all of them.`
+      : '';
+
+  const qs = viewQuery();
+  qs.delete('group_by');
+  qs.set('view', 'consolidated');
+  const base = `/api/jobs/${state.jobId}/download?${qs.toString()}`;
+  $('dl-consolidated-csv').href = `${base}&format=csv`;
+  $('dl-consolidated-json').href = `${base}&format=json`;
 }
 
 function renderResult(data) {

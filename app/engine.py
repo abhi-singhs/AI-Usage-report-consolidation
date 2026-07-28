@@ -18,6 +18,8 @@ from .config import Settings, date_range, day_count, validate_enterprise, valida
 from .github_client import GitHubClient, GitHubError
 from .ratelimit import RateLimiter
 from .reports import ExportResult, ReportError, fetch_export
+from .scim import ScimResolver, ScimUser, collect_guids
+from .seats import SeatCollection, fetch_seats
 
 EventFn = Callable[[str, dict[str, Any]], None]
 
@@ -39,6 +41,9 @@ class CollectResult:
     enterprise: str = ""
     start_date: str = ""
     end_date: str = ""
+    seats: SeatCollection = field(default_factory=SeatCollection)
+    scim_users: dict[str, ScimUser] = field(default_factory=dict)
+    scim_summary: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -50,6 +55,8 @@ class CollectResult:
             "exports": self.exports,
             "warnings": self.warnings,
             "schema": self.schema.as_dict(),
+            "seats": self.seats.summary(),
+            "scim": self.scim_summary,
         }
 
 
@@ -63,6 +70,66 @@ def _needs_per_day(rows: list[agg.Row], schema: agg.Schema, span_days: int) -> s
     if len(distinct) <= 1:
         return f"the export only covers {len(distinct)} distinct date(s) across a {span_days}-day range"
     return None
+
+
+async def _enrich(
+    client: GitHubClient,
+    settings: Settings,
+    result: CollectResult,
+    notify: Callable[..., None],
+) -> None:
+    """Add Copilot licence data and de-obfuscate GUID logins.
+
+    Both sources are best-effort: a token that cannot read them degrades the
+    consolidated export to blank columns plus a warning, never a failed job.
+    """
+    if settings.fetch_seats:
+        notify("phase", phase="seats", message="Fetching Copilot licence assignments")
+        result.seats = await fetch_seats(
+            client,
+            result.enterprise,
+            on_page=lambda page, total: notify("seats_page", page=page, seats=total),
+        )
+        if result.seats.error:
+            message = f"Copilot seat data unavailable: {result.seats.error}"
+            result.warnings.append(message)
+            notify("seats_error", message=message)
+        else:
+            notify("seats_done", seats=len(result.seats.seats))
+
+    if not settings.resolve_guids or not result.schema.user_column:
+        return
+
+    guids = collect_guids(row.get(result.schema.user_column) for row in result.rows)
+    if not guids:
+        return
+
+    notify(
+        "phase",
+        phase="scim",
+        message=f"Resolving {len(guids)} obfuscated login(s) via SCIM",
+    )
+    resolver = ScimResolver(settings=settings, enterprise=result.enterprise)
+    done = 0
+
+    def progress(_user: ScimUser) -> None:
+        nonlocal done
+        done += 1
+        notify("scim_progress", completed=done, total=len(guids))
+
+    result.scim_users = await resolver.resolve_all(client, guids, on_progress=progress)
+    result.scim_summary = resolver.summary()
+
+    if resolver.disabled_reason:
+        message = (
+            f"Could not resolve {len(guids)} obfuscated GUID login(s) via SCIM: "
+            f"{resolver.disabled_reason} The enterprise SCIM API needs a classic PAT with the "
+            "scim:enterprise (or admin:enterprise) scope."
+        )
+        result.warnings.append(message)
+        notify("scim_error", message=message)
+    else:
+        notify("scim_done", **resolver.summary())
 
 
 async def collect(
@@ -141,6 +208,8 @@ async def collect(
                 result.headers = export.headers
                 result.schema = schema
                 result.mode_used = "range"
+                await _enrich(client, settings, result, notify)
+                check_cancel()
                 notify("phase", phase="aggregating", message="Aggregating per day")
                 return result
 
@@ -210,5 +279,7 @@ async def collect(
         result.headers = headers
         result.schema = agg.detect_schema(rows, headers)
         result.mode_used = "per-day"
+        await _enrich(client, settings, result, notify)
+        check_cancel()
         notify("phase", phase="aggregating", message="Aggregating per day")
         return result

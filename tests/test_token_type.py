@@ -82,24 +82,39 @@ def test_escape_hatch_allows_classic_pat():
 
 
 def test_settings_helpers_follow_the_allow_flag():
-    blocked = Settings(token="ghp_classic")
-    assert blocked.token_info().kind == "classic"
+    # One token now drives billing, seats and SCIM, so the gate is off by default.
+    relaxed = Settings(token="ghp_classic")
+    assert relaxed.token_info().kind == "classic"
+    assert relaxed.require_supported_token().kind == "classic"
+
+    blocked = Settings(token="ghp_classic", allow_unsupported_token=False)
     with pytest.raises(TokenTypeError):
         blocked.require_supported_token()
-
-    permitted = Settings(token="ghp_classic", allow_unsupported_token=True)
-    assert permitted.require_supported_token().kind == "classic"
 
     good = Settings(token="github_pat_abc")
     assert good.require_supported_token().supported is True
 
 
 def test_settings_reads_allow_flag_from_env(monkeypatch):
+    monkeypatch.delenv("STRICT_TOKEN_CHECK", raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_classic")
     monkeypatch.setenv("ALLOW_UNSUPPORTED_TOKEN", "true")
     assert Settings.from_env().allow_unsupported_token is True
     monkeypatch.setenv("ALLOW_UNSUPPORTED_TOKEN", "false")
     assert Settings.from_env().allow_unsupported_token is False
+
+
+def test_token_check_is_relaxed_by_default_and_strict_on_request(monkeypatch):
+    monkeypatch.delenv("ALLOW_UNSUPPORTED_TOKEN", raising=False)
+    monkeypatch.delenv("STRICT_TOKEN_CHECK", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classic")
+    assert Settings.from_env().allow_unsupported_token is True
+
+    monkeypatch.setenv("STRICT_TOKEN_CHECK", "true")
+    strict = Settings.from_env()
+    assert strict.allow_unsupported_token is False
+    with pytest.raises(TokenTypeError):
+        strict.require_supported_token()
 
 
 def test_kind_sets_do_not_overlap():
