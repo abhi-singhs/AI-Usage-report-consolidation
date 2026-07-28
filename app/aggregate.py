@@ -1,0 +1,435 @@
+"""Schema detection, filtering and per-day aggregation of usage report rows.
+
+The ``ai_credit`` report schema is not fully documented and has changed shape
+before, so every column is discovered heuristically at runtime and the raw
+header list is always surfaced to the caller rather than silently dropped.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Iterable, Mapping, Sequence
+
+Row = dict[str, Any]
+
+# Candidate column names, most specific first. Compared after normalisation
+# (lowercased, non-alphanumeric stripped).
+DATE_CANDIDATES = (
+    "date",
+    "usagedate",
+    "day",
+    "usageday",
+    "billingdate",
+    "reportdate",
+    "timestamp",
+    "usageat",
+    "occurredat",
+    "createdat",
+    "periodstart",
+    "startdate",
+)
+
+CREDIT_CANDIDATES = (
+    "aicredits",
+    "aicredit",
+    "credits",
+    "credit",
+    "creditsused",
+    "creditamount",
+    "totalcredits",
+    "quantity",
+    "netamount",
+    "totalamount",
+    "grossamount",
+    "amount",
+    "value",
+    "usage",
+    "units",
+)
+
+USER_CANDIDATES = (
+    "username",
+    "user",
+    "userlogin",
+    "login",
+    "actor",
+    "handle",
+    "userid",
+    "email",
+)
+
+DIMENSION_CANDIDATES = (
+    "organization",
+    "org",
+    "organizationname",
+    "repository",
+    "repo",
+    "repositoryname",
+    "username",
+    "user",
+    "login",
+    "actor",
+    "model",
+    "modelname",
+    "product",
+    "sku",
+    "costcenter",
+    "costcentername",
+    "costcentre",
+    "unittype",
+    "usagetype",
+    "producttype",
+    "workflow",
+    "feature",
+    "agent",
+    "enterprise",
+    "billingtype",
+    "pricingmodel",
+    "requesttype",
+)
+
+# Columns that are numeric but are not meaningful to sum.
+NON_SUMMABLE = {"unitprice", "priceperunit", "pricepermillion", "rate", "multiplier", "id"}
+
+_NUMBER_RE = re.compile(r"^-?[\d,]*\.?\d+(?:[eE][-+]?\d+)?$")
+
+
+def norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def to_number(value: Any) -> float | None:
+    """Coerce a cell to a float, tolerating currency symbols and thousands separators."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    text = text.replace("$", "").replace("\u20ac", "").replace("\u00a3", "").strip()
+    if text.startswith("(") and text.endswith(")"):
+        text = "-" + text[1:-1]
+    if not _NUMBER_RE.match(text):
+        return None
+    try:
+        return float(text.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def to_date(value: Any) -> date | None:
+    """Coerce a cell to a date, tolerating datetimes and a few common formats."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+
+    head = text[:10]
+    try:
+        return date.fromisoformat(head)
+    except ValueError:
+        pass
+
+    normalised = text.replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(normalised).date()
+    except ValueError:
+        pass
+
+    for fmt in ("%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d", "%d-%b-%Y", "%b %d, %Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+
+    if text.isdigit() and len(text) in (10, 13):
+        try:
+            seconds = int(text) / (1000 if len(text) == 13 else 1)
+            return datetime.utcfromtimestamp(seconds).date()
+        except (ValueError, OSError, OverflowError):
+            return None
+    return None
+
+
+@dataclass
+class Schema:
+    """What we worked out about the shape of the report."""
+
+    headers: list[str] = field(default_factory=list)
+    date_column: str | None = None
+    credit_column: str | None = None
+    user_column: str | None = None
+    measures: list[str] = field(default_factory=list)
+    dimensions: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "headers": self.headers,
+            "date_column": self.date_column,
+            "credit_column": self.credit_column,
+            "user_column": self.user_column,
+            "measures": self.measures,
+            "dimensions": self.dimensions,
+        }
+
+
+def _pick(headers: Sequence[str], candidates: Sequence[str]) -> str | None:
+    lookup = {norm(h): h for h in headers}
+    for candidate in candidates:
+        if candidate in lookup:
+            return lookup[candidate]
+    for candidate in candidates:
+        for key, original in lookup.items():
+            if candidate in key:
+                return original
+    return None
+
+
+def detect_schema(rows: Sequence[Row], headers: Sequence[str] | None = None) -> Schema:
+    """Infer date, credit, user, measure and dimension columns from the data."""
+    ordered: list[str] = [h for h in (headers or []) if not str(h).startswith("__")]
+    seen = set(ordered)
+    for row in rows:
+        for key in row:
+            if key not in seen and not str(key).startswith("__"):
+                seen.add(key)
+                ordered.append(key)
+
+    schema = Schema(headers=ordered)
+    if not ordered:
+        return schema
+
+    sample = rows[:500]
+
+    date_col = _pick(ordered, DATE_CANDIDATES)
+    if date_col and sample and not any(to_date(r.get(date_col)) for r in sample):
+        date_col = None
+    if date_col is None:
+        for header in ordered:
+            values = [r.get(header) for r in sample if r.get(header) not in (None, "")]
+            if values and all(to_date(v) is not None for v in values[:50]):
+                date_col = header
+                break
+    schema.date_column = date_col
+
+    numeric: list[str] = []
+    for header in ordered:
+        if header == date_col:
+            continue
+        values = [r.get(header) for r in sample if r.get(header) not in (None, "")]
+        if not values:
+            continue
+        parsed = [to_number(v) for v in values[:100]]
+        if all(p is not None for p in parsed):
+            numeric.append(header)
+
+    schema.measures = [h for h in numeric if norm(h) not in NON_SUMMABLE]
+
+    credit_col = _pick(schema.measures, CREDIT_CANDIDATES)
+    if credit_col is None and schema.measures:
+        credit_col = schema.measures[0]
+    schema.credit_column = credit_col
+
+    numeric_set = set(numeric)
+    dims: list[str] = []
+    for header in ordered:
+        if header == date_col or header in numeric_set:
+            continue
+        values = [r.get(header) for r in sample if r.get(header) not in (None, "")]
+        if not values:
+            continue
+        distinct = len({str(v) for v in values})
+        if distinct <= max(200, len(sample) // 2) or norm(header) in DIMENSION_CANDIDATES:
+            dims.append(header)
+
+    preferred = [h for h in dims if norm(h) in DIMENSION_CANDIDATES]
+    rest = [h for h in dims if h not in preferred]
+    schema.dimensions = preferred + rest
+    schema.user_column = _pick(schema.dimensions, USER_CANDIDATES) or _pick(ordered, USER_CANDIDATES)
+    return schema
+
+
+def _matches(row: Row, filters: Mapping[str, Any]) -> bool:
+    for column, wanted in filters.items():
+        if wanted in (None, "", [], ()):
+            continue
+        actual = row.get(column)
+        actual_text = "" if actual is None else str(actual)
+        if isinstance(wanted, (list, tuple, set)):
+            allowed = {str(w).strip().lower() for w in wanted if str(w).strip()}
+            if allowed and actual_text.strip().lower() not in allowed:
+                return False
+        else:
+            if str(wanted).strip().lower() not in actual_text.lower():
+                return False
+    return True
+
+
+def apply_filters(rows: Sequence[Row], filters: Mapping[str, Any] | None) -> list[Row]:
+    if not filters:
+        return list(rows)
+    return [row for row in rows if _matches(row, filters)]
+
+
+def distinct_values(rows: Sequence[Row], columns: Iterable[str], limit: int = 200) -> dict[str, list[str]]:
+    """Collect the distinct values of each dimension, for UI filter dropdowns."""
+    out: dict[str, list[str]] = {}
+    for column in columns:
+        values: set[str] = set()
+        for row in rows:
+            value = row.get(column)
+            if value in (None, ""):
+                continue
+            values.add(str(value))
+            if len(values) > limit:
+                break
+        out[column] = sorted(values)[:limit]
+    return out
+
+
+def _blank_bucket(measures: Sequence[str]) -> dict[str, Any]:
+    return {"rows": 0, "credits": 0.0, "users": set(), "measures": {m: 0.0 for m in measures}}
+
+
+def _finish(bucket: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "rows": bucket["rows"],
+        "credits": round(bucket["credits"], 6),
+        "unique_users": len(bucket["users"]),
+        "measures": {k: round(v, 6) for k, v in bucket["measures"].items()},
+    }
+
+
+def aggregate(
+    rows: Sequence[Row],
+    schema: Schema,
+    *,
+    group_by: Sequence[str] | None = None,
+    filters: Mapping[str, Any] | None = None,
+    fallback_date: str | None = None,
+) -> dict[str, Any]:
+    """Roll rows up per day, optionally split by one or more dimensions.
+
+    ``fallback_date`` is used for rows with no usable date value, which is how
+    per-day fan-out results (one export per day) get attributed correctly.
+    """
+    group_by = [g for g in (group_by or []) if g in schema.headers]
+    filtered = apply_filters(rows, filters)
+
+    per_day: dict[str, dict[str, Any]] = {}
+    per_group: dict[tuple[str, ...], dict[str, Any]] = {}
+    breakdown: dict[tuple[str, ...], dict[str, Any]] = {}
+    totals = _blank_bucket(schema.measures)
+    undated = 0
+
+    for row in filtered:
+        day_value = to_date(row.get(schema.date_column)) if schema.date_column else None
+        if day_value is not None:
+            day = day_value.isoformat()
+        elif row.get("__date"):
+            day = str(row["__date"])
+        elif fallback_date:
+            day = fallback_date
+            undated += 1
+        else:
+            day = "unknown"
+            undated += 1
+
+        credits = to_number(row.get(schema.credit_column)) if schema.credit_column else None
+        credits = credits or 0.0
+        user = row.get(schema.user_column) if schema.user_column else None
+
+        targets = [per_day.setdefault(day, _blank_bucket(schema.measures)), totals]
+        if group_by:
+            key = tuple(str(row.get(g, "") or "") for g in group_by)
+            targets.append(per_group.setdefault(key, _blank_bucket(schema.measures)))
+            targets.append(breakdown.setdefault((day, *key), _blank_bucket(schema.measures)))
+
+        for bucket in targets:
+            bucket["rows"] += 1
+            bucket["credits"] += credits
+            if user:
+                bucket["users"].add(str(user))
+            for measure in schema.measures:
+                value = to_number(row.get(measure))
+                if value is not None:
+                    bucket["measures"][measure] += value
+
+    days = [{"date": day, **_finish(bucket)} for day, bucket in sorted(per_day.items())]
+
+    groups = [
+        {"key": dict(zip(group_by, key)), **_finish(bucket)}
+        for key, bucket in sorted(per_group.items(), key=lambda kv: -kv[1]["credits"])
+    ]
+
+    detail = [
+        {"date": key[0], "key": dict(zip(group_by, key[1:])), **_finish(bucket)}
+        for key, bucket in sorted(breakdown.items())
+    ]
+
+    return {
+        "schema": schema.as_dict(),
+        "group_by": group_by,
+        "days": days,
+        "groups": groups,
+        "detail": detail,
+        "totals": _finish(totals),
+        "row_count": len(filtered),
+        "filtered_out": len(rows) - len(filtered),
+        "undated_rows": undated,
+    }
+
+
+# --------------------------------------------------------------------------
+# serialisation
+# --------------------------------------------------------------------------
+
+
+def days_to_csv(result: Mapping[str, Any]) -> str:
+    """Per-day summary as CSV (with group columns when a group-by is active)."""
+    group_by = list(result.get("group_by") or [])
+    schema = result.get("schema") or {}
+    credit_column = schema.get("credit_column")
+    measures = [m for m in (schema.get("measures") or []) if m != credit_column]
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+
+    header = ["date", *group_by, "credits", "rows", "unique_users", *measures]
+    writer.writerow(header)
+
+    source = result.get("detail") if group_by else result.get("days")
+    for item in source or []:
+        key = item.get("key") or {}
+        writer.writerow(
+            [
+                item.get("date", ""),
+                *[key.get(g, "") for g in group_by],
+                item.get("credits", 0),
+                item.get("rows", 0),
+                item.get("unique_users", 0),
+                *[(item.get("measures") or {}).get(m, 0) for m in measures],
+            ]
+        )
+    return buffer.getvalue()
+
+
+def rows_to_csv(rows: Sequence[Row], headers: Sequence[str]) -> str:
+    """Raw rows as CSV."""
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer, fieldnames=list(headers), lineterminator="\n", extrasaction="ignore"
+    )
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({k: row.get(k, "") for k in headers})
+    return buffer.getvalue()

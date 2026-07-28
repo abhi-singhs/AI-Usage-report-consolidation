@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Credit Usage &mdash; per-day reports</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%232f81f7'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <h1>AI Credit Usage</h1>
+    <span class="sub">GitHub Enterprise Cloud &middot; per-day breakdown</span>
+  </div>
+  <div id="health" class="health">checking&hellip;</div>
+</header>
+
+<main>
+  <!-- ---------------- filters ---------------- -->
+  <section class="card" id="filters">
+    <h2>Filters</h2>
+    <form id="job-form">
+      <label>Enterprise slug
+        <input id="enterprise" name="enterprise" placeholder="my-enterprise" required autocomplete="off" />
+        <small>The value in <code>github.com/enterprises/&lt;slug&gt;</code></small>
+      </label>
+
+      <div class="presets" id="presets">
+        <button type="button" data-preset="7">Last 7 days</button>
+        <button type="button" data-preset="30">Last 30 days</button>
+        <button type="button" data-preset="90">Last 90 days</button>
+        <button type="button" data-preset="mtd">This month</button>
+        <button type="button" data-preset="lastmonth">Last month</button>
+      </div>
+
+      <div class="row">
+        <label>Start date <input type="date" id="start_date" required /></label>
+        <label>End date <input type="date" id="end_date" /></label>
+      </div>
+
+      <div class="row">
+        <label>Mode
+          <select id="mode">
+            <option value="auto">Auto (range, fall back to per-day)</option>
+            <option value="range">Range only</option>
+            <option value="per-day">One export per day</option>
+          </select>
+        </label>
+        <label>Concurrency
+          <input type="number" id="max_concurrency" min="1" max="10" value="2" />
+        </label>
+      </div>
+
+      <div class="row checks">
+        <label class="check"><input type="checkbox" id="reuse_existing" checked /> Reuse completed exports</label>
+        <label class="check"><input type="checkbox" id="cache_enabled" checked /> Use local cache</label>
+      </div>
+
+      <details class="advanced">
+        <summary>Advanced</summary>
+        <label>API base URL <input id="api_url" placeholder="https://api.github.com" autocomplete="off" /></label>
+        <label>Token override
+          <input type="password" id="token" placeholder="leave blank to use .env / GITHUB_TOKEN" autocomplete="off" />
+          <small>Kept in memory only &mdash; never written to disk or logged.</small>
+        </label>
+      </details>
+
+      <div id="plan-hint" class="hint"></div>
+
+      <div class="actions">
+        <button type="submit" id="run" class="primary">Run report</button>
+        <button type="button" id="cancel" class="ghost" disabled>Cancel</button>
+      </div>
+      <div id="form-error" class="error" hidden></div>
+    </form>
+  </section>
+
+  <!-- ---------------- progress ---------------- -->
+  <section class="card" id="progress-card" hidden>
+    <h2>Progress <span id="job-status" class="pill">queued</span></h2>
+    <div class="bar"><div id="bar-fill"></div></div>
+    <div class="meta">
+      <span id="phase-msg">&mdash;</span>
+      <span id="counters"></span>
+      <span id="elapsed"></span>
+    </div>
+    <div class="ratelimit">
+      <strong>Rate limit</strong>
+      <span id="rl-remaining">&mdash;</span>
+      <span id="rl-reset"></span>
+      <span id="rl-pause" class="warn"></span>
+      <span id="rl-retries"></span>
+    </div>
+    <div id="daygrid" class="daygrid" hidden></div>
+    <details open><summary>Activity log</summary><div id="log" class="log"></div></details>
+  </section>
+
+  <!-- ---------------- results ---------------- -->
+  <section class="card" id="results" hidden>
+    <h2>Results</h2>
+    <div id="warnings"></div>
+    <div class="totals" id="totals"></div>
+
+    <div class="viewbar">
+      <label>Group by
+        <select id="group_by" multiple size="4"></select>
+      </label>
+      <div id="filter-fields" class="filter-fields"></div>
+      <div class="viewactions">
+        <button type="button" id="apply-view" class="primary small">Apply</button>
+        <button type="button" id="reset-view" class="ghost small">Reset</button>
+      </div>
+    </div>
+
+    <canvas id="chart" height="220"></canvas>
+
+    <div class="tablewrap">
+      <table id="day-table"><thead></thead><tbody></tbody></table>
+    </div>
+
+    <div id="groups-wrap" hidden>
+      <h3>Totals by group</h3>
+      <div class="tablewrap"><table id="group-table"><thead></thead><tbody></tbody></table></div>
+    </div>
+
+    <div class="downloads">
+      <a id="dl-csv" class="btn" download>Download per-day CSV</a>
+      <a id="dl-json" class="btn" download>Download per-day JSON</a>
+      <a id="dl-raw" class="btn ghost" download>Download raw rows CSV</a>
+    </div>
+
+    <details><summary>Detected schema &amp; exports</summary>
+      <pre id="schema-dump"></pre>
+    </details>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
