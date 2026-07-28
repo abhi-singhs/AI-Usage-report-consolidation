@@ -25,7 +25,8 @@ Requires **Python 3.10+**. Four commands: make a virtualenv, install, add your t
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env                      # then put your token in GITHUB_TOKEN.venv/bin/python -m uvicorn app.main:app --port 8000
+cp .env.example .env                      # then put your token in GITHUB_TOKEN
+.venv/bin/python -m uvicorn app.main:app --port 8000
 ```
 
 **Windows** — the same steps; works in both PowerShell and Command Prompt.
@@ -71,9 +72,9 @@ To share this tool, just share the folder — all it needs is Python 3.10+ and a
 1. Go to <https://github.com/settings/personal-access-tokens/new>.
 2. Set **Resource owner** to your enterprise (not your personal account).
 3. Under **Permissions → Enterprise**, grant **Enterprise billing: Read-only**.
-4. The account must be an **enterprise owner or billing manager**.
 
-The result starts with `github_pat_`.
+The result starts with `github_pat_`. Your account must be an **enterprise owner or billing
+manager** — without that, the token is valid but the report endpoints return 404.
 
 **Supply it** via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced →
 Token override** in the UI. The override is held in memory for the request only — never written to
