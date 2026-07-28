@@ -32,7 +32,7 @@ def dated_rows(start: str, end: str):
 
 @pytest.fixture
 def patched(monkeypatch):
-    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "github_pat_testtoken")
     monkeypatch.setenv("CACHE_ENABLED", "false")
     monkeypatch.setenv("REUSE_EXISTING", "false")
     monkeypatch.setenv("REQUEST_MIN_INTERVAL", "0")
@@ -98,7 +98,38 @@ def test_missing_token_exits_2(patched, monkeypatch, capsys):
     monkeypatch.setenv("GITHUB_TOKEN", "")
     monkeypatch.setenv("GH_TOKEN", "")
     assert cli.main(BASE_ARGS) == 2
-    assert "no GitHub token" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "no GitHub token" in err
+    assert "fine-grained" in err
+
+
+def test_classic_pat_exits_2_with_guidance(patched, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    assert cli.main(BASE_ARGS) == 2
+    err = capsys.readouterr().err
+    assert "only accepts fine-grained" in err
+    assert "personal-access-tokens/new" in err
+    # It should bail before touching the API.
+    assert patched.created == 0
+
+
+def test_classic_pat_via_flag_exits_2(patched, capsys):
+    assert cli.main([*BASE_ARGS, "--token", "gho_oauthtoken"]) == 2
+    assert "fine-grained" in capsys.readouterr().err
+
+
+def test_allow_unsupported_token_flag_proceeds(patched, capsys):
+    args = [*BASE_ARGS, "--token", "ghp_classicpat", "--allow-unsupported-token"]
+    assert cli.main(args) == 0
+    assert patched.created == 1
+
+
+def test_unrecognised_token_warns_but_runs(patched, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_TOKEN", "mystery-token")
+    # -q would swallow the advisory, so run without it.
+    args = ["-e", "acme", "-s", "2026-07-01", "--end", "2026-07-04"]
+    assert cli.main(args) == 0
+    assert "does not match any known GitHub token prefix" in capsys.readouterr().err
 
 
 def test_invalid_date_exits_2(patched, capsys):

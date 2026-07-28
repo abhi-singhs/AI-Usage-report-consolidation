@@ -25,8 +25,7 @@ Requires **Python 3.10+**. Four commands: make a virtualenv, install, add your t
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env                      # then put your token in GITHUB_TOKEN
-.venv/bin/python -m uvicorn app.main:app --port 8000
+cp .env.example .env                      # then put your token in GITHUB_TOKEN.venv/bin/python -m uvicorn app.main:app --port 8000
 ```
 
 **Windows** — the same steps; works in both PowerShell and Command Prompt.
@@ -41,6 +40,9 @@ copy .env.example .env
 Then open <http://127.0.0.1:8000>, enter the enterprise slug, pick a date range, hit **Run report**.
 
 The first three commands are one-time setup — after that, only the last one is needed to start it.
+
+> **You need a fine-grained token** (`github_pat_…`). Classic PATs and `gh auth login` tokens are
+> rejected by this API — see [Token](#token).
 
 Useful extras on either OS:
 
@@ -59,28 +61,54 @@ To share this tool, just share the folder — all it needs is Python 3.10+ and a
 
 ## Token
 
-The token must belong to an **enterprise owner or billing manager**.
+> **This API only accepts fine-grained tokens.** Classic PATs (`ghp_…`) and OAuth tokens
+> (`gho_…`, which is what `gh auth login` gives you) are rejected regardless of their scopes —
+> `manage_billing:enterprise` will not help. The tool checks the token type locally and refuses
+> to start rather than letting you hit a confusing 401/403.
 
-| Token type | What to grant |
-| --- | --- |
-| Classic PAT | `manage_billing:enterprise` scope |
-| Fine-grained PAT | Enterprise permission → *Enterprise billing* (read) |
+**Create the token**
 
-Supply it via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced → Token
-override** in the UI. The override is held in memory for the request only — it is never written to
-disk and never appears in the log.
+1. Go to <https://github.com/settings/personal-access-tokens/new>.
+2. Set **Resource owner** to your enterprise (not your personal account).
+3. Under **Permissions → Enterprise**, grant **Enterprise billing: Read-only**.
+4. The account must be an **enterprise owner or billing manager**.
+
+The result starts with `github_pat_`.
+
+**Supply it** via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced →
+Token override** in the UI. The override is held in memory for the request only — never written to
+disk, never logged. `GH_TOKEN` is read as a fallback, but note that a `gh auth login` token is an
+OAuth token and will be refused.
 
 Setting it in the environment instead of `.env`:
 
 | Shell | Command |
 | --- | --- |
-| bash / zsh | `export GITHUB_TOKEN=ghp_xxx` |
-| PowerShell (this session) | `$env:GITHUB_TOKEN = 'ghp_xxx'` |
-| PowerShell (persist for your user) | `setx GITHUB_TOKEN ghp_xxx` — then reopen the terminal |
-| Command Prompt | `set GITHUB_TOKEN=ghp_xxx` |
+| bash / zsh | `export GITHUB_TOKEN=github_pat_xxx` |
+| PowerShell (this session) | `$env:GITHUB_TOKEN = 'github_pat_xxx'` |
+| PowerShell (persist for your user) | `setx GITHUB_TOKEN github_pat_xxx` — then reopen the terminal |
+| Command Prompt | `set GITHUB_TOKEN=github_pat_xxx` |
 
-`GH_TOKEN` is accepted as a fallback, so if you're already signed in with the GitHub CLI
-(`gh auth login`) that token is picked up automatically.
+### How the token check behaves
+
+Detection is by prefix, before any network call:
+
+| Prefix | Type | Result |
+| --- | --- | --- |
+| `github_pat_` | Fine-grained PAT | ✅ Accepted |
+| `ghp_` | Classic PAT | ❌ Blocked with instructions |
+| `gho_` | OAuth token (`gh auth login`) | ❌ Blocked with instructions |
+| `ghr_` | GitHub App refresh token | ❌ Blocked with instructions |
+| `ghu_` / `ghs_` | GitHub App user / installation token | ⚠️ Warned, allowed to try |
+| anything else | Unrecognised | ⚠️ Warned, allowed to try |
+
+Where it's enforced: the UI shows the type in the header badge, live under the token override
+field, and in a banner; `POST /api/jobs` and `GET /api/exports` return `400` before any job is
+queued; the CLI exits `2`; and `engine.collect()` re-checks as a backstop. `/api/health` reports
+the type without spending an API call on a token that cannot work.
+
+If GitHub ever starts accepting other token types, set `ALLOW_UNSUPPORTED_TOKEN=true` (or pass
+`--allow-unsupported-token`) to skip the local check and let the API decide.
 
 For a `ghe.com` tenant, set `GITHUB_API_URL=https://api.SUBDOMAIN.ghe.com`.
 
@@ -139,6 +167,7 @@ continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
 | `-o, --out` | Write to a file instead of stdout |
 | `--raw` | Emit the raw report rows instead of the rollup |
 | `--no-reuse` / `--no-cache` | Always create a fresh export / ignore the local cache |
+| `--allow-unsupported-token` | Skip the fine-grained token check and try anyway |
 | `-q, --quiet` | Silence progress output |
 
 Progress goes to stderr and data to stdout, so `... --format csv > report.csv` works. Exit codes:
@@ -183,7 +212,7 @@ All optional except the token; see `.env.example`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GITHUB_TOKEN` | — | Enterprise admin / billing manager token |
+| `GITHUB_TOKEN` | — | **Fine-grained** token (`github_pat_…`) for an enterprise admin / billing manager |
 | `GITHUB_API_URL` | `https://api.github.com` | API base (change for `ghe.com`) |
 | `ENTERPRISE` | — | Pre-fills the slug in the UI |
 | `MAX_CONCURRENCY` | `2` | Parallel daily exports |
@@ -196,6 +225,7 @@ All optional except the token; see `.env.example`.
 | `HTTP_TIMEOUT` | `60` | Per-request timeout (seconds) |
 | `REUSE_EXISTING` | `true` | Reuse matching completed exports |
 | `CACHE_ENABLED` | `true` | Cache downloaded rows in `out/cache/` |
+| `ALLOW_UNSUPPORTED_TOKEN` | `false` | Skip the fine-grained token check |
 
 ## HTTP API
 
@@ -203,7 +233,8 @@ The UI is a thin client over these endpoints, so you can script against them too
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Token status, API base, defaults |
+| `GET` | `/api/health` | Token status and type, API base, defaults |
+| `GET` | `/api/token-check?token=…` | Classify a token locally (no API call) |
 | `GET` | `/api/exports?enterprise=…` | List the enterprise's usage report exports |
 | `POST` | `/api/jobs` | Start a run |
 | `GET` | `/api/jobs` | List jobs in this process |
@@ -264,8 +295,10 @@ no token needed.
 
 | Symptom | Likely cause |
 | --- | --- |
-| `403 Forbidden` | Token isn't an enterprise admin / billing manager, or is missing `manage_billing:enterprise`. |
-| `404 Not Found` | Wrong enterprise **slug** — use the value from `github.com/enterprises/<slug>`, not the display name. |
+| `only accepts fine-grained tokens` | You're using a classic PAT or a `gh auth login` token. Create a fine-grained one — see [Token](#token). |
+| `401 Unauthorized` | Token expired, or it's not fine-grained. |
+| `403 Forbidden` | The account isn't an enterprise admin / billing manager, or the token lacks *Enterprise billing* (read). |
+| `404 Not Found` | Wrong enterprise **slug** — use the value from `github.com/enterprises/<slug>`, not the display name. A fine-grained token whose **resource owner** isn't this enterprise also gives 404. |
 | `still processing after 900s` | Long range on a large enterprise. Raise `POLL_TIMEOUT` or split the range. |
 | No rows returned | No AI credit usage in that window, or the range predates AI credit billing. |
 | "Falling back to per-day exports" | Expected — the range export had no usable per-row date. |

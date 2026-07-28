@@ -17,7 +17,7 @@ from app.reports import ReportError
 from .fake_github import FakeGitHub
 
 BASE = Settings(
-    token="test-token",
+    token="github_pat_testtoken",
     api_url="https://api.github.com",
     request_min_interval=0.0,
     create_min_interval=0.0,

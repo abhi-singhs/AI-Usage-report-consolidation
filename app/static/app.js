@@ -10,6 +10,8 @@ const state = {
   filters: {},
   groupBy: [],
   token: '',
+  tokenType: null,
+  overrideType: null,
   timer: null,
 };
 
@@ -38,6 +40,28 @@ async function api(path, options) {
 
 // ---------------------------------------------------------------- health
 
+const FINE_GRAINED_URL = 'https://github.com/settings/personal-access-tokens/new';
+
+function showTokenBanner(kind, text) {
+  const el = $('token-banner');
+  if (!text) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.className = `banner ${kind}`;
+  el.textContent = text + ' ';
+  const link = document.createElement('a');
+  link.href = FINE_GRAINED_URL;
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  link.textContent = 'Create a fine-grained token';
+  el.appendChild(link);
+}
+
+function tokenLabel(type) {
+  if (!type || !type.kind) return '';
+  if (type.kind === 'fine_grained') return 'fine-grained token';
+  return type.label || type.kind;
+}
+
 async function loadHealth() {
   const el = $('health');
   try {
@@ -50,21 +74,57 @@ async function loadHealth() {
     }
     $('end_date').max = h.today;
     $('start_date').max = h.today;
-    if (h.token_configured && h.token && h.token.ok) {
-      el.className = 'health ok';
-      el.textContent = `token ok - ${h.token.remaining}/${h.token.limit} API calls left - ${h.api_url}`;
+
+    const type = h.token_type || {};
+    state.tokenType = { ...type, allow_unsupported_token: !!h.allow_unsupported_token };
+    // A rejected token type is fatal on its own, before any API call.
+    if (h.token_configured && type.rejected && !h.allow_unsupported_token) {
+      el.className = 'health bad';
+      el.title = type.message || '';
+      el.textContent = `unsupported token type: ${tokenLabel(type)}`;
+      showTokenBanner('bad', type.message || '');
+    } else if (h.token_configured && h.token && h.token.ok) {
+      el.className = type.supported ? 'health ok' : 'health warn';
+      el.textContent =
+        `${tokenLabel(type)} ok - ${h.token.remaining}/${h.token.limit} API calls left - ${h.api_url}`;
+      el.title = type.message || '';
+      showTokenBanner('warn', type.supported ? '' : type.message || '');
     } else if (h.token_configured) {
       el.className = 'health bad';
       const reason = String((h.token && h.token.reason) || 'unknown').split('\n')[0].slice(0, 120);
       el.title = (h.token && h.token.reason) || '';
       el.textContent = `token rejected: ${reason}`;
+      showTokenBanner('bad', type.rejected ? type.message || '' : '');
     } else {
       el.className = 'health bad';
       el.textContent = 'no token - set GITHUB_TOKEN in .env or use the Advanced token field';
+      showTokenBanner('bad', 'This tool needs a fine-grained token with enterprise billing read access.');
     }
   } catch (err) {
     el.className = 'health bad';
     el.textContent = `health check failed: ${err.message}`;
+  }
+}
+
+// Classify whatever is in the token override box, locally, as the user types.
+async function checkTokenField() {
+  const el = $('token-type');
+  const value = $('token').value.trim();
+  if (!value) {
+    el.hidden = true;
+    state.overrideType = null;
+    return;
+  }
+  try {
+    const info = await api(`/api/token-check?token=${encodeURIComponent(value)}`);
+    state.overrideType = info;
+    el.hidden = false;
+    el.className = 'token-type ' + (info.supported ? 'ok' : info.rejected ? 'bad' : 'warn');
+    el.textContent = info.supported
+      ? `Looks like a ${info.label} — supported.`
+      : info.message || info.label;
+  } catch {
+    el.hidden = true;
   }
 }
 
@@ -111,6 +171,15 @@ async function runJob(event) {
   event.preventDefault();
   setError('');
   state.token = $('token').value.trim();
+
+  // Whichever token will actually be used, refuse early if it is the wrong type.
+  if (state.token && !state.overrideType) await checkTokenField();
+  const effective = state.token ? state.overrideType : state.tokenType;
+  if (effective && effective.rejected && !effective.allow_unsupported_token) {
+    setError(effective.message || 'This API only accepts fine-grained tokens.');
+    $('token').focus();
+    return;
+  }
 
   const payload = {
     enterprise: $('enterprise').value.trim(),
@@ -454,6 +523,13 @@ $('presets').addEventListener('click', (e) => {
 ['start_date', 'end_date', 'mode', 'max_concurrency'].forEach((id) =>
   $(id).addEventListener('change', updateHint)
 );
+
+let tokenCheckTimer = null;
+$('token').addEventListener('input', () => {
+  state.overrideType = null;
+  clearTimeout(tokenCheckTimer);
+  tokenCheckTimer = setTimeout(() => { checkTokenField().catch(() => {}); }, 250);
+});
 
 $('apply-view').onclick = () => {
   state.groupBy = Array.from($('group_by').selectedOptions).map((o) => o.value);

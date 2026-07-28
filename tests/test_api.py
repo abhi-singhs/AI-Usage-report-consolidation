@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app import jobs as jobstore
 from app import main
 from app.engine import collect as real_collect
+from app.github_client import check_token as real_check_token
 
 from .fake_github import FakeGitHub
 
@@ -36,7 +37,7 @@ def dated_rows(start: str, end: str):
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
-    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "github_pat_testtoken")
     monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
     monkeypatch.setenv("CACHE_ENABLED", "false")
     monkeypatch.setenv("REUSE_EXISTING", "false")
@@ -51,7 +52,12 @@ def client(monkeypatch, tmp_path):
         kwargs["transport"] = api.transport()
         return await real_collect(settings, enterprise, start, end, **kwargs)
 
+    async def patched_check(settings, **kwargs):
+        kwargs.setdefault("transport", api.transport())
+        return await real_check_token(settings, **kwargs)
+
     monkeypatch.setattr(jobstore, "collect", patched)
+    monkeypatch.setattr(main, "check_token", patched_check)
     jobstore.STORE = jobstore.JobStore()
 
     with TestClient(main.app) as test_client:
@@ -94,6 +100,39 @@ def test_health_reports_token_state(client):
     assert body["token_configured"] is True
     assert body["api_url"] == "https://api.github.com"
     assert "today" in body
+    assert body["token_type"]["kind"] == "fine_grained"
+    assert body["token_type"]["supported"] is True
+    assert body["allow_unsupported_token"] is False
+    assert body["token"]["ok"] is True
+    assert body["token"]["usable"] is True
+
+
+def test_health_flags_a_classic_pat_without_calling_github(client, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    before = len(client.fake.calls)
+    body = client.get("/api/health").json()
+    assert body["token_type"]["kind"] == "classic"
+    assert body["token_type"]["rejected"] is True
+    assert body["token"]["ok"] is False
+    assert body["token"]["usable"] is False
+    assert "fine-grained" in body["token"]["reason"]
+    # The type alone is disqualifying, so we should not have spent an API call.
+    assert len(client.fake.calls) == before
+
+
+def test_token_check_classifies_an_override(client):
+    good = client.get("/api/token-check", params={"token": "github_pat_abc"}).json()
+    assert good["kind"] == "fine_grained" and good["supported"] is True
+
+    bad = client.get("/api/token-check", params={"token": "ghp_classic"}).json()
+    assert bad["kind"] == "classic" and bad["rejected"] is True
+    assert "fine-grained" in bad["message"]
+
+
+def test_token_check_falls_back_to_the_configured_token(client):
+    body = client.get("/api/token-check").json()
+    assert body["configured"] is True
+    assert body["kind"] == "fine_grained"
 
 
 def test_job_lifecycle_and_result(client):
@@ -191,6 +230,47 @@ def test_missing_token_is_rejected(client, monkeypatch):
     )
     assert response.status_code == 400
     assert "token" in response.json()["detail"].lower()
+
+
+def test_classic_pat_is_rejected_before_the_job_starts(client, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    response = client.post(
+        "/api/jobs", json={"enterprise": "acme", "start_date": "2026-07-01"}
+    )
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "fine-grained" in detail
+    assert "ALLOW_UNSUPPORTED_TOKEN" in detail
+    # Nothing should have been queued.
+    assert client.get("/api/jobs").json()["jobs"] == []
+
+
+def test_classic_pat_override_in_the_request_is_rejected(client):
+    response = client.post(
+        "/api/jobs",
+        json={"enterprise": "acme", "start_date": "2026-07-01", "token": "ghp_classicpat"},
+    )
+    assert response.status_code == 400
+    assert "fine-grained" in response.json()["detail"]
+
+
+def test_allow_unsupported_token_lets_a_classic_pat_through(client, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_classicpat")
+    monkeypatch.setenv("ALLOW_UNSUPPORTED_TOKEN", "true")
+    response = client.post(
+        "/api/jobs", json={"enterprise": "acme", "start_date": "2026-07-01"}
+    )
+    assert response.status_code == 200
+    snap = wait_for(client, response.json()["id"])
+    assert snap["status"] == "completed"
+
+
+def test_exports_endpoint_rejects_a_classic_pat(client):
+    response = client.get(
+        "/api/exports", params={"enterprise": "acme", "token": "ghp_classicpat"}
+    )
+    assert response.status_code == 400
+    assert "fine-grained" in response.json()["detail"]
 
 
 def test_unknown_job_returns_404(client):

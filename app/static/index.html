@@ -17,6 +17,8 @@
   <div id="health" class="health">checking&hellip;</div>
 </header>
 
+<div id="token-banner" class="banner" hidden></div>
+
 <main>
   <!-- ---------------- filters ---------------- -->
   <section class="card" id="filters">
@@ -63,8 +65,10 @@
         <label>API base URL <input id="api_url" placeholder="https://api.github.com" autocomplete="off" /></label>
         <label>Token override
           <input type="password" id="token" placeholder="leave blank to use .env / GITHUB_TOKEN" autocomplete="off" />
-          <small>Kept in memory only &mdash; never written to disk or logged.</small>
+          <small>Must be a <strong>fine-grained</strong> token (<code>github_pat_&hellip;</code>) &mdash;
+            classic PATs are rejected by this API. Kept in memory only, never written to disk or logged.</small>
         </label>
+        <div id="token-type" class="token-type" hidden></div>
       </details>
 
       <div id="plan-hint" class="hint"></div>

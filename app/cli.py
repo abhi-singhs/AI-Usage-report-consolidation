@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from . import aggregate as agg
-from .config import ConfigError, Settings, ensure_dirs, validate_range
+from .config import (
+    FINE_GRAINED_HELP,
+    ConfigError,
+    Settings,
+    TokenTypeError,
+    ensure_dirs,
+    validate_range,
+)
 from .engine import MODES, Cancelled, collect
 from .github_client import GitHubError
 from .reports import ReportError
@@ -37,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", "-o", help="Write output to this file instead of stdout")
     parser.add_argument("--raw", action="store_true", help="Emit raw rows instead of the rollup")
     parser.add_argument("--token", help="GitHub token (defaults to GITHUB_TOKEN / .env)")
+    parser.add_argument(
+        "--allow-unsupported-token",
+        action="store_true",
+        help="Try even if the token is not fine-grained (the API will likely reject it)",
+    )
     parser.add_argument("--api-url", help="API base URL (defaults to GITHUB_API_URL)")
     parser.add_argument("--no-reuse", action="store_true", help="Never reuse existing exports")
     parser.add_argument("--no-cache", action="store_true", help="Ignore the local cache")
@@ -103,11 +115,20 @@ async def run(args: argparse.Namespace) -> int:
         reuse_existing=False if args.no_reuse else None,
         cache_enabled=False if args.no_cache else None,
         send_email=True if args.send_email else None,
+        allow_unsupported_token=True if args.allow_unsupported_token else None,
     )
     if not settings.token:
         print("error: no GitHub token. Set GITHUB_TOKEN, use .env, or pass --token.", file=sys.stderr)
+        print(f"       {FINE_GRAINED_HELP}", file=sys.stderr)
         return 2
 
+    try:
+        token_info = settings.require_supported_token()
+    except TokenTypeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if token_info.message and not args.quiet:
+        print(f"warning: {token_info.message}", file=sys.stderr)
     start_d, end_d = validate_range(args.start, args.end)
     filters = parse_filters(args.filter)
 
