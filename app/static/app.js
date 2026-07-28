@@ -12,6 +12,7 @@ const state = {
   groupBy: [],
   token: '',
   timer: null,
+  today: '',
 };
 
 // ---------------------------------------------------------------- helpers
@@ -68,8 +69,10 @@ async function loadHealth() {
       setPlaceholder('credits_per_usd', h.defaults.credits_per_usd);
       setPlaceholder('currency', h.defaults.currency);
     }
-    $('end_date').max = h.today;
+    // The end date is left unbounded here; the server clamps it to today.
+    state.today = h.today || '';
     $('start_date').max = h.today;
+    updateHint();
     if (h.token_configured && h.token && h.token.ok) {
       el.className = 'health ok';
       el.textContent = `token ok - ${h.token.remaining}/${h.token.limit} API calls left - ${h.api_url}`;
@@ -109,19 +112,22 @@ function applyPreset(kind) {
 
 function updateHint() {
   const s = $('start_date').value;
-  const e = $('end_date').value || s;
+  const picked = $('end_date').value || s;
   const hint = $('plan-hint');
   if (!s) { hint.textContent = ''; return; }
-  const days = Math.floor((new Date(e) - new Date(s)) / 86400000) + 1;
+  // The server clamps the end date to today, so count days against the clamped value.
+  const clamped = state.today && picked > state.today ? state.today : picked;
+  const note = clamped !== picked ? ` End date is beyond today, so it is clamped to ${clamped}.` : '';
+  const days = Math.floor((new Date(clamped) - new Date(s)) / 86400000) + 1;
   if (days <= 0) { hint.textContent = 'End date is before start date.'; return; }
   const mode = $('mode').value;
   if (mode === 'per-day') {
     const conc = Math.max(1, parseInt($('max_concurrency').value, 10) || 1);
-    hint.textContent = `${days} day(s) - ${days} separate exports at concurrency ${conc}. This can take a while.`;
+    hint.textContent = `${days} day(s) - ${days} separate exports at concurrency ${conc}. This can take a while.${note}`;
   } else if (mode === 'range') {
-    hint.textContent = `${days} day(s) - 1 export, aggregated locally by date column.`;
+    hint.textContent = `${days} day(s) - 1 export, aggregated locally by date column.${note}`;
   } else {
-    hint.textContent = `${days} day(s) - 1 export first; falls back to ${days} daily exports only if needed.`;
+    hint.textContent = `${days} day(s) - 1 export first; falls back to ${days} daily exports only if needed.${note}`;
   }
 }
 
