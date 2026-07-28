@@ -45,9 +45,6 @@ Then open <http://127.0.0.1:8000>, enter the enterprise slug, pick a date range,
 
 The first three commands are one-time setup — after that, only the last one is needed to start it.
 
-> **Use a fine-grained token** (`github_pat_…`) for the billing data. One token now drives all
-> three data sources, so which type you pick is a trade-off — see [Token](#token).
-
 Useful extras on either OS:
 
 | Want | Add |
@@ -65,63 +62,40 @@ To share this tool, just share the folder — all it needs is Python 3.10+ and a
 
 ## Token
 
-One token drives all three data sources, and they don't agree on what they want:
+The token must belong to an **enterprise owner or billing manager**.
 
-| Data | Endpoint | Wants |
+| Token type | What to grant |
+| --- | --- |
+| Classic PAT | `manage_billing:enterprise` scope |
+| Fine-grained PAT | Enterprise permission → *Enterprise billing* (read) |
+
+The same token also drives the two sources behind the [consolidated export](#consolidated-per-user-export),
+which want a little more:
+
+| Data | Endpoint | What to grant |
 | --- | --- | --- |
-| AI credit usage | `/enterprises/{ent}/settings/billing/reports` | **Fine-grained only** — classic PATs (`ghp_…`) and OAuth tokens (`gho_…`) are rejected whatever their scopes |
-| Copilot licences | `/enterprises/{ent}/copilot/billing/seats` | Fine-grained with *GitHub Copilot Business: Read-only*, or a classic PAT with `manage_billing:copilot` / `read:enterprise` |
-| Removed-user identities | `/scim/v2/enterprises/{ent}/Users/{id}` | **Classic PAT only**, with `scim:enterprise` or `admin:enterprise` |
+| Copilot licences | `/enterprises/{ent}/copilot/billing/seats` | `manage_billing:copilot` / `read:enterprise`, or fine-grained *GitHub Copilot Business* (read) |
+| Removed-user identities | `/scim/v2/enterprises/{ent}/Users/{id}` | Classic PAT with `scim:enterprise` or `admin:enterprise` |
 
-So a fine-grained token gets you usage and licences but not SCIM; a classic PAT gets you SCIM but
-not usage. Whichever you supply, **anything it cannot read degrades to blank columns plus a
-warning** — the run never fails because of it. Start with a fine-grained token; if the GUID logins
-matter more than a warning banner, swap in a classic PAT and accept that billing will refuse it.
+Neither is required. Anything the token cannot read degrades to blank columns plus a warning, and
+the run still completes.
 
-**Create the fine-grained token**
+Supply it via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced → Token
+override** in the UI. The override is held in memory for the request only — it is never written to
+disk and never appears in the log.
 
-1. Go to <https://github.com/settings/personal-access-tokens/new>.
-2. Set **Resource owner** to your enterprise (not your personal account).
-3. Under **Permissions → Enterprise**, grant **Enterprise billing: Read-only** and, for licence
-   columns, **GitHub Copilot Business: Read-only**.
-
-The result starts with `github_pat_`. Your account must be an **enterprise owner or billing
-manager** — without that, the token is valid but the report endpoints return 404.
-
-**Supply it** via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced →
-Token override** in the UI. The override is held in memory for the request only — never written to
-disk, never logged. `GH_TOKEN` is read as a fallback.
 
 Setting it in the environment instead of `.env`:
 
 | Shell | Command |
 | --- | --- |
-| bash / zsh | `export GITHUB_TOKEN=github_pat_xxx` |
-| PowerShell (this session) | `$env:GITHUB_TOKEN = 'github_pat_xxx'` |
-| PowerShell (persist for your user) | `setx GITHUB_TOKEN github_pat_xxx` — then reopen the terminal |
-| Command Prompt | `set GITHUB_TOKEN=github_pat_xxx` |
+| bash / zsh | `export GITHUB_TOKEN=ghp_xxx` |
+| PowerShell (this session) | `$env:GITHUB_TOKEN = 'ghp_xxx'` |
+| PowerShell (persist for your user) | `setx GITHUB_TOKEN ghp_xxx` — then reopen the terminal |
+| Command Prompt | `set GITHUB_TOKEN=ghp_xxx` |
 
-### How the token check behaves
-
-Detection is by prefix, before any network call:
-
-| Prefix | Type | Result |
-| --- | --- | --- |
-| `github_pat_` | Fine-grained PAT | ✅ Accepted silently |
-| `ghp_` | Classic PAT | ⚠️ Warned — billing will refuse it, SCIM needs it |
-| `gho_` | OAuth token (`gh auth login`) | ⚠️ Warned |
-| `ghr_` | GitHub App refresh token | ⚠️ Warned |
-| `ghu_` / `ghs_` | GitHub App user / installation token | ⚠️ Warned |
-| anything else | Unrecognised | ⚠️ Warned |
-
-The type is surfaced everywhere: the UI header badge, live under the token override field, a
-banner, the job's warnings, and the CLI's stderr. `/api/health` reports it without spending an API
-call.
-
-Set `STRICT_TOKEN_CHECK=true` (or pass `--strict-token-check`) to turn the warning back into a hard
-block: `POST /api/jobs` and `GET /api/exports` then return `400` before any job is queued and the
-CLI exits `2`. `ALLOW_UNSUPPORTED_TOKEN=true` (or `--allow-unsupported-token`) is the per-run
-escape hatch out of strict mode.
+`GH_TOKEN` is accepted as a fallback, so if you're already signed in with the GitHub CLI
+(`gh auth login`) that token is picked up automatically.
 
 For a `ghe.com` tenant, set `GITHUB_API_URL=https://api.SUBDOMAIN.ghe.com`.
 
@@ -274,8 +248,6 @@ continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
 | `--copilot-cost-business` / `--copilot-cost-enterprise` | Monthly seat prices |
 | `--credits-per-usd` / `--currency` | Conversion rate and currency label |
 | `--no-reuse` / `--no-cache` | Always create a fresh export / ignore the local cache |
-| `--strict-token-check` | Refuse to run unless the token is fine-grained |
-| `--allow-unsupported-token` | Skip the fine-grained token check and try anyway |
 | `-q, --quiet` | Silence progress output |
 
 Progress goes to stderr and data to stdout, so `... --format csv > report.csv` works. Exit codes:
@@ -320,7 +292,7 @@ All optional except the token; see `.env.example`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GITHUB_TOKEN` | — | Token for an enterprise admin / billing manager — see [Token](#token) |
+| `GITHUB_TOKEN` | — | Enterprise admin / billing manager token — see [Token](#token) |
 | `GITHUB_API_URL` | `https://api.github.com` | API base (change for `ghe.com`) |
 | `ENTERPRISE` | — | Pre-fills the slug in the UI |
 | `MAX_CONCURRENCY` | `2` | Parallel daily exports |
@@ -333,8 +305,6 @@ All optional except the token; see `.env.example`.
 | `HTTP_TIMEOUT` | `60` | Per-request timeout (seconds) |
 | `REUSE_EXISTING` | `true` | Reuse matching completed exports |
 | `CACHE_ENABLED` | `true` | Cache downloaded rows in `out/cache/` and SCIM lookups in `out/cache/scim/` |
-| `STRICT_TOKEN_CHECK` | `false` | Refuse to run unless the token is fine-grained |
-| `ALLOW_UNSUPPORTED_TOKEN` | `!STRICT_TOKEN_CHECK` | Escape hatch out of strict mode |
 | `FETCH_SEATS` | `true` | Fetch Copilot licence assignments |
 | `RESOLVE_GUIDS` | `true` | Resolve removed-user GUIDs through SCIM |
 | `SCIM_CACHE_TTL` | `86400` | Seconds a cached SCIM lookup stays valid; `0` disables it |
@@ -350,8 +320,7 @@ The UI is a thin client over these endpoints, so you can script against them too
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Token status and type, API base, defaults |
-| `GET` | `/api/token-check?token=…` | Classify a token locally (no API call) |
+| `GET` | `/api/health` | Token status, API base, defaults |
 | `GET` | `/api/exports?enterprise=…` | List the enterprise's usage report exports |
 | `POST` | `/api/jobs` | Start a run |
 | `GET` | `/api/jobs` | List jobs in this process |
@@ -417,10 +386,8 @@ order, the HTTP API, SSE and the CLI. No network access and no token needed.
 
 | Symptom | Likely cause |
 | --- | --- |
-| `only accepts fine-grained tokens` | `STRICT_TOKEN_CHECK` is on and the token is a classic PAT or a `gh auth login` token. Create a fine-grained one — see [Token](#token). |
-| `401 Unauthorized` | Token expired, or it's not fine-grained. |
-| `403 Forbidden` | The account isn't an enterprise admin / billing manager, or the token lacks *Enterprise billing* (read). |
-| `404 Not Found` | Wrong enterprise **slug** — use the value from `github.com/enterprises/<slug>`, not the display name. A fine-grained token whose **resource owner** isn't this enterprise also gives 404. |
+| `403 Forbidden` | Token isn't an enterprise admin / billing manager, or is missing `manage_billing:enterprise`. |
+| `404 Not Found` | Wrong enterprise **slug** — use the value from `github.com/enterprises/<slug>`, not the display name. |
 | `still processing after 900s` | Long range on a large enterprise. Raise `POLL_TIMEOUT` or split the range. |
 | No rows returned | No AI credit usage in that window, or the range predates AI credit billing. |
 | "Falling back to per-day exports" | Expected — the range export had no usable per-row date. |

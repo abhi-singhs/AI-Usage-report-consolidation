@@ -38,21 +38,6 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .health.ok { color: var(--green); }
 .health.bad { color: var(--red); }
-.health.warn { color: var(--amber); }
-
-/* Full-width notice under the header, e.g. an unsupported token type. */
-.banner {
-  margin: 0; padding: 10px 22px; font-size: 13px;
-  border-bottom: 1px solid var(--border);
-}
-.banner.bad { background: rgba(248, 81, 73, 0.12); color: var(--red); }
-.banner.warn { background: rgba(210, 153, 34, 0.12); color: var(--amber); }
-.banner a { color: inherit; font-weight: 600; }
-
-.token-type { font-size: 12px; margin-top: 6px; line-height: 1.45; }
-.token-type.ok { color: var(--green); }
-.token-type.warn { color: var(--amber); }
-.token-type.bad { color: var(--red); }
 
 main {
   max-width: 1180px; margin: 0 auto; padding: 20px;

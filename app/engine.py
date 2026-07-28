@@ -146,7 +146,6 @@ async def collect(
     """Collect AI credit usage rows for the range."""
     slug = validate_enterprise(enterprise)
     start_d, end_d = validate_range(start, end)
-    token_info = settings.require_supported_token()
     start_s, end_s = start_d.isoformat(), end_d.isoformat()
     span = day_count(start_d, end_d)
     mode = mode if mode in MODES else "auto"
@@ -173,9 +172,6 @@ async def collect(
     )
 
     result = CollectResult(enterprise=slug, start_date=start_s, end_date=end_s)
-    if token_info.message:
-        result.warnings.append(token_info.message)
-        notify("token_warning", message=token_info.message, token_kind=token_info.kind)
     notify("phase", phase="starting", message=f"{slug}: {start_s} to {end_s} ({span} day(s))")
 
     async with GitHubClient(

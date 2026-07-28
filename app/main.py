@@ -96,13 +96,10 @@ async def _github_error(_: Request, exc: GitHubError) -> JSONResponse:
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     settings = base_settings()
-    info = settings.token_info()
-    check = await check_token(settings) if settings.token else {"ok": False, "reason": info.message}
+    info = await check_token(settings) if settings.token else {"ok": False, "reason": "no token"}
     return {
         "token_configured": bool(settings.token),
-        "token": check,
-        "token_type": info.as_dict(),
-        "allow_unsupported_token": settings.allow_unsupported_token,
+        "token": info,
         "api_url": settings.api_url,
         "enterprise": settings.enterprise,
         "today": today_utc().isoformat(),
@@ -123,17 +120,6 @@ async def health() -> dict[str, Any]:
     }
 
 
-@app.get("/api/token-check")
-async def token_check(token: str | None = None) -> dict[str, Any]:
-    """Classify a token locally — no network call, so it is safe to call on keystroke."""
-    settings = merged_settings({"token": token})
-    return {
-        "configured": bool(settings.token),
-        **settings.token_info().as_dict(),
-        "allow_unsupported_token": settings.allow_unsupported_token,
-    }
-
-
 @app.get("/api/exports")
 async def exports(
     enterprise: str,
@@ -143,7 +129,6 @@ async def exports(
     settings = merged_settings({"token": token, "api_url": api_url})
     if not settings.token:
         raise HTTPException(status_code=400, detail="No GitHub token configured")
-    settings.require_supported_token()
     limiter = RateLimiter(
         max_concurrency=1,
         request_min_interval=settings.request_min_interval,
@@ -170,9 +155,6 @@ async def create_job(request: JobRequest) -> dict[str, Any]:
             detail="No GitHub token. Set GITHUB_TOKEN in .env or paste one in the token field.",
         )
     try:
-        # Reject classic/OAuth tokens up front so the user sees it in the form
-        # rather than as a failed job.
-        settings.require_supported_token()
         job = jobstore.start_job(settings, request.model_dump())
     except ConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
