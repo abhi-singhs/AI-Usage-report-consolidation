@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+from calendar import monthrange
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -32,8 +34,6 @@ DEFAULT_COPILOT_COST_ENTERPRISE = 39.0
 PRICING_FIELDS: tuple[str, ...] = (
     "credits_per_usd",
     "currency",
-    "default_aic_user_level",
-    "aic_billing_dollar_assigned",
     "copilot_cost_business",
     "copilot_cost_enterprise",
 )
@@ -69,17 +69,6 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.lower() in {"1", "true", "yes", "on"}
 
 
-def _env_optional_float(name: str) -> float | None:
-    """Read a float that is meaningfully absent when unset."""
-    raw = _env_str(name)
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return None
-
-
 def _positive_float(name: str, default: float) -> float:
     """Read a float that must stay above zero (used for divisors)."""
     value = _env_float(name, default)
@@ -109,10 +98,13 @@ class Settings:
     # -- consolidation ---------------------------------------------------
     fetch_seats: bool = True
     resolve_guids: bool = True
+    fetch_audit_log: bool = True
+    # GitHub retains enterprise audit events for 180 days by default, so asking
+    # for more than that buys nothing.
+    audit_log_lookback_days: int = 180
+    audit_log_max_pages: int = 10
     credits_per_usd: float = DEFAULT_CREDITS_PER_USD
     currency: str = "USD"
-    default_aic_user_level: float = 0.0
-    aic_billing_dollar_assigned: float | None = None
     copilot_cost_business: float = DEFAULT_COPILOT_COST_BUSINESS
     copilot_cost_enterprise: float = DEFAULT_COPILOT_COST_ENTERPRISE
     # SCIM answers are live state, not history, so their cache expires.
@@ -137,10 +129,11 @@ class Settings:
             cache_enabled=_env_bool("CACHE_ENABLED", True),
             fetch_seats=_env_bool("FETCH_SEATS", True),
             resolve_guids=_env_bool("RESOLVE_GUIDS", True),
+            fetch_audit_log=_env_bool("FETCH_AUDIT_LOG", True),
+            audit_log_lookback_days=max(0, _env_int("AUDIT_LOG_LOOKBACK_DAYS", 180)),
+            audit_log_max_pages=max(1, _env_int("AUDIT_LOG_MAX_PAGES", 10)),
             credits_per_usd=_positive_float("CREDITS_PER_USD", DEFAULT_CREDITS_PER_USD),
             currency=_env_str("CURRENCY", "USD").upper(),
-            default_aic_user_level=max(0.0, _env_float("DEFAULT_AIC_USER_LEVEL", 0.0)),
-            aic_billing_dollar_assigned=_env_optional_float("AIC_BILLING_DOLLAR_ASSIGNED"),
             copilot_cost_business=max(
                 0.0, _env_float("COPILOT_COST_BUSINESS", DEFAULT_COPILOT_COST_BUSINESS)
             ),
@@ -198,19 +191,17 @@ class Settings:
             return None
         return round(float(credits) / self.credits_per_usd, 6)
 
-    @property
-    def default_aic_usd(self) -> float | None:
-        """Dollar value of the default per-user AI credit allowance."""
-        if not self.default_aic_user_level:
-            return None
-        return self.credits_to_usd(self.default_aic_user_level)
+    def audit_since(self, start: str | date) -> str | None:
+        """Earliest date to ask the audit log for.
 
-    @property
-    def aic_dollar_assigned(self) -> float | None:
-        """Budget assigned per user, defaulting to the value of the default allowance."""
-        if self.aic_billing_dollar_assigned is not None:
-            return round(float(self.aic_billing_dollar_assigned), 6)
-        return self.default_aic_usd
+        A suspension that explains a row in the report usually happened *before*
+        the reporting window - somebody suspended in May still shows up in June's
+        licence snapshot - so the lookback reaches back from the range start.
+        """
+        if self.audit_log_lookback_days <= 0:
+            return None
+        start_d = parse_date(start, "start_date")
+        return (start_d - timedelta(days=self.audit_log_lookback_days)).isoformat()
 
 
 def today_utc() -> date:
@@ -242,6 +233,44 @@ def validate_range(start: str | date, end: str | date | None) -> tuple[date, dat
     if start_d > end_d:
         raise ConfigError(f"start_date {start_d} must be on or before end_date {end_d}")
     return start_d, end_d
+
+
+MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+
+
+def parse_month(value: str | date, field: str = "month") -> str:
+    """Validate a ``YYYY-MM`` billing month and return it normalised."""
+    if isinstance(value, date):
+        return f"{value.year:04d}-{value.month:02d}"
+    text = str(value or "").strip()
+    match = MONTH_RE.match(text)
+    if not match:
+        raise ConfigError(f"{field} must be a billing month (YYYY-MM), got {value!r}")
+    year, month = int(match.group(1)), int(match.group(2))
+    if not 1 <= month <= 12:
+        raise ConfigError(f"{field} must be a billing month (YYYY-MM), got {value!r}")
+    return f"{year:04d}-{month:02d}"
+
+
+def month_bounds(value: str | date) -> tuple[date, date]:
+    """First and last day of a billing month, with the end clamped to today.
+
+    Asking for days that have not happened yet only makes the usage report do
+    extra work for rows that cannot exist, so a month in progress stops at today.
+    """
+    month = parse_month(value)
+    year, index = int(month[:4]), int(month[5:])
+    start = date(year, index, 1)
+    end = date(year, index, monthrange(year, index)[1])
+    today = today_utc()
+    if start > today:
+        raise ConfigError(f"month {month} is in the future (today is {today} UTC)")
+    return start, min(end, today)
+
+
+def current_month() -> str:
+    today = today_utc()
+    return f"{today.year:04d}-{today.month:02d}"
 
 
 def validate_enterprise(value: str) -> str:

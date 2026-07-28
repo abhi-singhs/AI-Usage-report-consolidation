@@ -14,7 +14,14 @@ from typing import Any
 
 from . import aggregate as agg
 from . import consolidate as consol
-from .config import ConfigError, Settings, ensure_dirs, validate_range
+from .config import (
+    ConfigError,
+    Settings,
+    current_month,
+    ensure_dirs,
+    month_bounds,
+    validate_range,
+)
 from .engine import MODES, Cancelled, collect
 from .github_client import GitHubError
 from .reports import ReportError
@@ -28,7 +35,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Per-day GitHub Enterprise Cloud AI credit usage report.",
     )
     parser.add_argument("--enterprise", "-e", required=True, help="Enterprise slug")
-    parser.add_argument("--start", "-s", required=True, help="Start date, YYYY-MM-DD")
+    parser.add_argument(
+        "--month",
+        "-m",
+        help="Billing month to report, YYYY-MM (defaults to the current month)",
+    )
+    parser.add_argument("--start", "-s", help="Start date, YYYY-MM-DD (instead of --month)")
     parser.add_argument("--end", help="End date, YYYY-MM-DD (defaults to today UTC)")
     parser.add_argument("--mode", choices=MODES, default="auto", help="Collection strategy")
     parser.add_argument("--concurrency", "-c", type=int, help="Max parallel daily exports")
@@ -50,14 +62,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Leave obfuscated GUID logins unresolved (skip SCIM lookups)",
     )
     parser.add_argument(
-        "--default-aic-level",
-        type=float,
-        help="Monthly AI credit allowance per user (drives default_aic_usd)",
+        "--no-audit-log",
+        action="store_true",
+        help="Skip the enterprise audit log lookup (suspension dates and actors)",
     )
     parser.add_argument(
-        "--aic-dollar-assigned",
-        type=float,
-        help="Dollar budget assigned per user (defaults to the allowance in dollars)",
+        "--audit-lookback-days",
+        type=int,
+        help="How far before the start date to search the audit log (default 180)",
     )
     parser.add_argument("--copilot-cost-business", type=float, help="Monthly cost of a Business seat")
     parser.add_argument(
@@ -130,6 +142,7 @@ def render_consolidated(rows: list[dict[str, Any]]) -> str:
         "plan_type",
         "seat_status",
         "user_status",
+        "suspended_at",
         "aic_consumed",
         "aic_consumed_usd",
     )
@@ -143,7 +156,7 @@ def render_consolidated(rows: list[dict[str, Any]]) -> str:
     lines = []
     for index, row in enumerate(table):
         cells = [
-            cell.rjust(widths[i]) if i >= 5 else cell.ljust(widths[i])
+            cell.rjust(widths[i]) if i >= 6 else cell.ljust(widths[i])
             for i, cell in enumerate(row)
         ]
         lines.append("  ".join(cells).rstrip())
@@ -163,8 +176,8 @@ async def run(args: argparse.Namespace) -> int:
         send_email=True if args.send_email else None,
         fetch_seats=False if args.no_seats else None,
         resolve_guids=False if args.no_resolve_guids else None,
-        default_aic_user_level=args.default_aic_level,
-        aic_billing_dollar_assigned=args.aic_dollar_assigned,
+        fetch_audit_log=False if args.no_audit_log else None,
+        audit_log_lookback_days=args.audit_lookback_days,
         copilot_cost_business=args.copilot_cost_business,
         copilot_cost_enterprise=args.copilot_cost_enterprise,
         credits_per_usd=args.credits_per_usd,
@@ -174,7 +187,10 @@ async def run(args: argparse.Namespace) -> int:
         print("error: no GitHub token. Set GITHUB_TOKEN, use .env, or pass --token.", file=sys.stderr)
         return 2
 
-    start_d, end_d = validate_range(args.start, args.end)
+    if args.start:
+        start_d, end_d = validate_range(args.start, args.end)
+    else:
+        start_d, end_d = month_bounds(args.month or current_month())
     filters = parse_filters(args.filter)
 
     def emit(kind: str, payload: dict[str, Any]) -> None:
@@ -198,6 +214,13 @@ async def run(args: argparse.Namespace) -> int:
             print(f"  {payload.get('date')}: ERROR {payload.get('error')}", file=sys.stderr)
         elif kind == "fallback":
             print(f"  falling back to per-day: {payload.get('reason')}", file=sys.stderr)
+        elif kind == "audit_done":
+            print(
+                f"  audit log: {payload.get('events')} event(s), "
+                f"{payload.get('suspended')} suspended, {payload.get('removed')} removed, "
+                f"{payload.get('logins_recovered')} username(s) recovered",
+                file=sys.stderr,
+            )
         elif kind in ("rate_limit_pause", "retry"):
             print(f"  rate limit: waiting {payload.get('seconds')}s "
                   f"({payload.get('reason')})", file=sys.stderr)
@@ -243,6 +266,7 @@ async def run(args: argparse.Namespace) -> int:
             settings,
             seats=collected.seats,
             scim_users=collected.scim_users,
+            audit=collected.audit,
             start_date=collected.start_date,
             end_date=collected.end_date,
             filters=filters,

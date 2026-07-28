@@ -12,7 +12,18 @@ from typing import Any
 
 from . import aggregate as agg
 from . import consolidate as consol
-from .config import OUT_DIR, Settings, day_count, ensure_dirs, validate_enterprise, validate_range
+from .audit import AuditLog
+from .config import (
+    OUT_DIR,
+    Settings,
+    current_month,
+    day_count,
+    ensure_dirs,
+    month_bounds,
+    parse_month,
+    validate_enterprise,
+    validate_range,
+)
 from .engine import Cancelled, CollectResult, collect
 from .scim import ScimUser
 from .seats import SeatCollection
@@ -82,6 +93,7 @@ class Job:
             "schema": self.schema.as_dict() if self.schema else None,
             "seats": self.result.seats.summary() if self.result else {},
             "scim": self.result.scim_summary if self.result else {},
+            "audit": self.result.audit_summary if self.result else {},
             "log": list(self.log),
         }
 
@@ -147,6 +159,8 @@ class JobStore:
                             for guid, user in job.result.scim_users.items()
                         },
                         "scim_summary": job.result.scim_summary,
+                        "audit": job.result.audit.as_dict(),
+                        "audit_summary": job.result.audit_summary,
                         "pricing": (job.settings or Settings.from_env()).pricing(),
                     }
                 )
@@ -190,6 +204,8 @@ class JobStore:
                 if isinstance(data, dict)
             },
             scim_summary=payload.get("scim_summary") or {},
+            audit=AuditLog.from_dict(payload.get("audit")),
+            audit_summary=payload.get("audit_summary") or {},
         )
         job.schema = agg.detect_schema(rows, headers)
         job.result.schema = job.schema
@@ -213,6 +229,7 @@ _PHASE_LABELS = {
     "per_day": "Requesting daily exports",
     "seats": "Fetching Copilot licences",
     "scim": "Resolving obfuscated logins",
+    "audit": "Reading the audit log",
     "aggregating": "Aggregating",
 }
 
@@ -267,6 +284,17 @@ def _make_emitter(job: Job):
                 f"({payload.get('cache_hits')} from cache)",
             )
         elif kind == "scim_error":
+            job.add_log("warn", str(payload.get("message")))
+        elif kind == "audit_progress":
+            job.message = f"Audit log: {payload.get('events')} event(s) from {payload.get('action')}"
+        elif kind == "audit_done":
+            job.add_log(
+                "info",
+                f"Audit log: {payload.get('events')} event(s), "
+                f"{payload.get('suspended')} suspended and {payload.get('removed')} removed user(s), "
+                f"{payload.get('logins_recovered')} username(s) recovered",
+            )
+        elif kind in ("audit_error", "audit_truncated"):
             job.add_log("warn", str(payload.get("message")))
         elif kind == "day_start":
             job.days[str(payload.get("date"))] = "running"
@@ -347,10 +375,18 @@ async def _run(job: Job, settings: Settings) -> None:
 def start_job(settings: Settings, params: dict[str, Any]) -> Job:
     """Validate params, create the job and schedule it."""
     enterprise = validate_enterprise(params.get("enterprise", ""))
-    start_d, end_d = validate_range(params.get("start_date", ""), params.get("end_date"))
+    # A billing month is the unit the dashboard reports in; explicit dates are
+    # still honoured so saved jobs and scripted callers keep working.
+    if params.get("start_date"):
+        start_d, end_d = validate_range(params["start_date"], params.get("end_date"))
+        month = parse_month(start_d)
+    else:
+        month = parse_month(params.get("month") or current_month())
+        start_d, end_d = month_bounds(month)
 
     clean = {
         "enterprise": enterprise,
+        "month": month,
         "start_date": start_d.isoformat(),
         "end_date": end_d.isoformat(),
         "mode": params.get("mode", "auto"),
@@ -409,6 +445,7 @@ def consolidated_for(
         active,
         seats=job.result.seats,
         scim_users=job.result.scim_users,
+        audit=job.result.audit,
         start_date=job.params.get("start_date"),
         end_date=job.params.get("end_date"),
         filters=filters,

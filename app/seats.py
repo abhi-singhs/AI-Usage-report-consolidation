@@ -9,6 +9,7 @@ seat API - so licence columns describe today's state for every billing period.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Callable
 
 from .github_client import GitHubClient, GitHubError
@@ -18,7 +19,29 @@ MAX_PAGES = 200  # 20k seats; a safety net against a server that never shrinks a
 
 SEAT_STATUS_ACTIVE = "active"
 SEAT_STATUS_PENDING_CANCELLATION = "pending_cancellation"
+SEAT_STATUS_CANCELLED = "cancelled"
 SEAT_STATUS_NONE = "no_seat"
+
+PLAN_BUSINESS = "business"
+PLAN_ENTERPRISE = "enterprise"
+
+
+def normalise_plan(plan_type: Any) -> str | None:
+    """Reduce whatever the seats API reports to ``business`` or ``enterprise``.
+
+    GitHub has spelled this ``business``, ``Business`` and ``copilot_business``
+    at different times, and the seat price is looked up from it, so the export
+    reports one of exactly two values (or nothing) rather than passing the raw
+    string through.
+    """
+    plan = str(plan_type or "").strip().lower()
+    if not plan:
+        return None
+    if "enterprise" in plan:
+        return PLAN_ENTERPRISE
+    if "business" in plan:
+        return PLAN_BUSINESS
+    return None
 
 
 def seats_path(enterprise: str) -> str:
@@ -48,12 +71,41 @@ class Seat:
     organization: str | None = None
 
     @property
+    def plan(self) -> str | None:
+        """``plan_type`` reduced to business/enterprise."""
+        return normalise_plan(self.plan_type)
+
+    @property
     def seat_status(self) -> str:
         return (
             SEAT_STATUS_PENDING_CANCELLATION
             if self.pending_cancellation_date
             else SEAT_STATUS_ACTIVE
         )
+
+    def held_at(self, as_of: date | None = None) -> bool:
+        """Was this licence already assigned by ``as_of``?
+
+        The seats API is a snapshot of today, so a licence handed out in July
+        would otherwise be reported against June as well.
+        """
+        if as_of is None:
+            return True
+        assigned = self.license_assigned_date
+        return not assigned or assigned <= as_of.isoformat()
+
+    def status_at(self, as_of: date | None = None) -> str:
+        """Seat status as of ``as_of`` rather than as of right now."""
+        if not self.held_at(as_of):
+            return SEAT_STATUS_NONE
+        if not self.pending_cancellation_date:
+            return SEAT_STATUS_ACTIVE
+        if as_of is None:
+            return SEAT_STATUS_PENDING_CANCELLATION
+        cancelled = _date_part(self.pending_cancellation_date)
+        if cancelled and cancelled <= as_of.isoformat():
+            return SEAT_STATUS_CANCELLED
+        return SEAT_STATUS_PENDING_CANCELLATION
 
     @property
     def assigned_via(self) -> str:
@@ -210,9 +262,13 @@ async def fetch_seats(
 
 __all__ = [
     "PER_PAGE",
+    "PLAN_BUSINESS",
+    "PLAN_ENTERPRISE",
     "SEAT_STATUS_ACTIVE",
+    "SEAT_STATUS_CANCELLED",
     "SEAT_STATUS_NONE",
     "SEAT_STATUS_PENDING_CANCELLATION",
+    "normalise_plan",
     "Seat",
     "SeatCollection",
     "fetch_seats",

@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from . import aggregate as agg
 from . import consolidate as consol
 from . import jobs as jobstore
-from .config import ConfigError, Settings, ensure_dirs, today_utc
+from .config import ConfigError, Settings, current_month, ensure_dirs, today_utc
 from .github_client import GitHubClient, GitHubError, check_token
 from .ratelimit import RateLimiter
 from .reports import list_exports
@@ -48,8 +48,8 @@ def merged_settings(payload: dict[str, Any] | None = None) -> Settings:
         send_email=payload.get("send_email"),
         fetch_seats=payload.get("fetch_seats"),
         resolve_guids=payload.get("resolve_guids"),
-        default_aic_user_level=payload.get("default_aic_user_level"),
-        aic_billing_dollar_assigned=payload.get("aic_billing_dollar_assigned"),
+        fetch_audit_log=payload.get("fetch_audit_log"),
+        audit_log_lookback_days=payload.get("audit_log_lookback_days"),
         copilot_cost_business=payload.get("copilot_cost_business"),
         copilot_cost_enterprise=payload.get("copilot_cost_enterprise"),
         credits_per_usd=payload.get("credits_per_usd"),
@@ -59,7 +59,10 @@ def merged_settings(payload: dict[str, Any] | None = None) -> Settings:
 
 class JobRequest(BaseModel):
     enterprise: str = Field(..., description="Enterprise slug")
-    start_date: str
+    # The dashboard reports one billing month at a time; start/end are still
+    # accepted so an existing script or saved job keeps working.
+    month: str | None = None
+    start_date: str | None = None
     end_date: str | None = None
     mode: str = "auto"
     token: str | None = None
@@ -70,8 +73,8 @@ class JobRequest(BaseModel):
     send_email: bool | None = None
     fetch_seats: bool | None = None
     resolve_guids: bool | None = None
-    default_aic_user_level: float | None = None
-    aic_billing_dollar_assigned: float | None = None
+    fetch_audit_log: bool | None = None
+    audit_log_lookback_days: int | None = None
     copilot_cost_business: float | None = None
     copilot_cost_enterprise: float | None = None
     credits_per_usd: float | None = None
@@ -110,10 +113,11 @@ async def health() -> dict[str, Any]:
             "poll_timeout": settings.poll_timeout,
             "fetch_seats": settings.fetch_seats,
             "resolve_guids": settings.resolve_guids,
+            "fetch_audit_log": settings.fetch_audit_log,
+            "audit_log_lookback_days": settings.audit_log_lookback_days,
             "credits_per_usd": settings.credits_per_usd,
             "currency": settings.currency,
-            "default_aic_user_level": settings.default_aic_user_level,
-            "aic_billing_dollar_assigned": settings.aic_dollar_assigned,
+            "month": current_month(),
             "copilot_cost_business": settings.copilot_cost_business,
             "copilot_cost_enterprise": settings.copilot_cost_enterprise,
         },

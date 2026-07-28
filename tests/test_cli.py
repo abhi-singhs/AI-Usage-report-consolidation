@@ -108,8 +108,6 @@ def test_consolidated_csv_output(patched, capsys):
         "--consolidated",
         "--format",
         "csv",
-        "--default-aic-level",
-        "300",
     ]
     assert cli.main(args) == 0
     lines = capsys.readouterr().out.strip().splitlines()
@@ -123,7 +121,6 @@ def test_consolidated_csv_output(patched, capsys):
     assert by_login["gone@corp.example"]["seat_status"] == "no_seat"
     assert by_login["ana"]["plan_type"] == "business"
     assert by_login["ana"]["gh_copilot_license_cost"] == "19.0"
-    assert by_login["ana"]["default_aic_usd"] == "3.0"
     assert by_login["ana"]["billing_period"] == "2026-07"
 
 
@@ -171,15 +168,12 @@ def test_pricing_overrides_apply(patched, capsys):
         "50",
         "--currency",
         "eur",
-        "--aic-dollar-assigned",
-        "7.5",
     ]
     assert cli.main(args) == 0
     payload = json.loads(capsys.readouterr().out)
     ana = next(r for r in payload["rows"] if r["user_login"] == "ana")
     assert ana["gh_copilot_license_cost"] == 21.0
     assert ana["currency"] == "EUR"
-    assert ana["aic_billing_dollar_assigned"] == 7.5
     # 4 credits over the range at 50 credits to the unit.
     assert ana["aic_consumed"] == 4.0
     assert ana["aic_consumed_usd"] == 0.08
@@ -207,3 +201,34 @@ def test_progress_goes_to_stderr(patched, capsys):
     captured = capsys.readouterr()
     assert "[starting]" in captured.err
     assert "[starting]" not in captured.out
+
+
+# --------------------------------------------------------------------------
+# billing month selector
+# --------------------------------------------------------------------------
+
+
+def test_month_flag_covers_the_whole_month(patched, capsys):
+    assert cli.main(["-e", "acme", "-m", "2026-06", "-q", "--format", "json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["start_date"] == "2026-06-01"
+    assert payload["end_date"] == "2026-06-30"
+
+
+def test_month_is_the_unit_of_the_consolidated_export(patched, capsys):
+    args = ["-e", "acme", "-m", "2026-06", "-q", "--consolidated", "--format", "json"]
+    assert cli.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["periods"] == ["2026-06"]
+
+
+def test_a_bad_month_exits_2(patched, capsys):
+    assert cli.main(["-e", "acme", "-m", "june", "-q"]) == 2
+    assert "YYYY-MM" in capsys.readouterr().err
+
+
+def test_start_date_still_overrides_the_month(patched, capsys):
+    args = ["-e", "acme", "-s", "2026-07-01", "--end", "2026-07-02", "-q", "--format", "json"]
+    assert cli.main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert (payload["start_date"], payload["end_date"]) == ("2026-07-01", "2026-07-02")

@@ -62,16 +62,21 @@ async function loadHealth() {
       $('cache_enabled').checked = h.defaults.cache_enabled;
       $('fetch_seats').checked = h.defaults.fetch_seats !== false;
       $('resolve_guids').checked = h.defaults.resolve_guids !== false;
-      setPlaceholder('default_aic_user_level', h.defaults.default_aic_user_level);
-      setPlaceholder('aic_billing_dollar_assigned', h.defaults.aic_billing_dollar_assigned);
+      $('fetch_audit_log').checked = h.defaults.fetch_audit_log !== false;
       setPlaceholder('copilot_cost_business', h.defaults.copilot_cost_business);
       setPlaceholder('copilot_cost_enterprise', h.defaults.copilot_cost_enterprise);
       setPlaceholder('credits_per_usd', h.defaults.credits_per_usd);
       setPlaceholder('currency', h.defaults.currency);
     }
-    // The end date is left unbounded here; the server clamps it to today.
     state.today = h.today || '';
-    $('start_date').max = h.today;
+    // A month that has not started yet cannot have usage.
+    const thisMonth = (h.defaults && h.defaults.month) || (h.today || '').slice(0, 7);
+    if (thisMonth) {
+      $('month').max = thisMonth;
+      // Always seed from the server, so a value the browser restored from a
+      // previous session cannot silently point at a different month.
+      $('month').value = thisMonth;
+    }
     updateHint();
     if (h.token_configured && h.token && h.token.ok) {
       el.className = 'health ok';
@@ -93,33 +98,50 @@ async function loadHealth() {
 
 // ---------------------------------------------------------------- presets
 
+// Months are counted back from the *server's* today, never the browser's: the
+// server clamps an unfinished month to its own UTC date, so a client clock in a
+// different timezone - or simply wrong - would otherwise offer a month the
+// server then trims to nothing.
+function monthsBack(count) {
+  const today = state.today || '';
+  if (!/^\d{4}-\d{2}/.test(today)) return '';
+  const year = parseInt(today.slice(0, 4), 10);
+  const index = parseInt(today.slice(5, 7), 10) - 1 - count;
+  const shifted = new Date(Date.UTC(year, index, 1));
+  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
 function applyPreset(kind) {
-  const today = new Date();
-  let start, end = today;
-  if (kind === 'mtd') {
-    start = new Date(today.getFullYear(), today.getMonth(), 1);
-  } else if (kind === 'lastmonth') {
-    start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    end = new Date(today.getFullYear(), today.getMonth(), 0);
-  } else {
-    const days = parseInt(kind, 10);
-    start = new Date(today.getTime() - (days - 1) * 86400000);
-  }
-  $('start_date').value = iso(start);
-  $('end_date').value = iso(end);
+  const value = monthsBack(parseInt(kind, 10) || 0);
+  if (value) $('month').value = value;
   updateHint();
 }
 
+// The month the report covers, and the day it is measured "as of" - the last
+// day of that month, or today when the month is still running.
+function monthWindow() {
+  const value = $('month').value;
+  if (!value) return null;
+  const year = parseInt(value.slice(0, 4), 10);
+  const index = parseInt(value.slice(5, 7), 10);
+  if (!year || !index) return null;
+  const start = `${value}-01`;
+  // Day 0 of the next month is the last day of this one. Built in UTC so that a
+  // browser east of Greenwich does not roll it back a day when it is formatted.
+  const end = iso(new Date(Date.UTC(year, index, 0)));
+  const clamped = state.today && end > state.today ? state.today : end;
+  return { start, end, asOf: clamped, partial: clamped !== end };
+}
+
 function updateHint() {
-  const s = $('start_date').value;
-  const picked = $('end_date').value || s;
   const hint = $('plan-hint');
-  if (!s) { hint.textContent = ''; return; }
-  // The server clamps the end date to today, so count days against the clamped value.
-  const clamped = state.today && picked > state.today ? state.today : picked;
-  const note = clamped !== picked ? ` End date is beyond today, so it is clamped to ${clamped}.` : '';
-  const days = Math.floor((new Date(clamped) - new Date(s)) / 86400000) + 1;
-  if (days <= 0) { hint.textContent = 'End date is before start date.'; return; }
+  const window = monthWindow();
+  if (!window) { hint.textContent = ''; return; }
+  const days = Math.floor((new Date(window.asOf) - new Date(window.start)) / 86400000) + 1;
+  if (days <= 0) { hint.textContent = 'That month has not started yet.'; return; }
+  const note = window.partial
+    ? ` The month is still running, so it is measured up to ${window.asOf}.`
+    : '';
   const mode = $('mode').value;
   if (mode === 'per-day') {
     const conc = Math.max(1, parseInt($('max_concurrency').value, 10) || 1);
@@ -140,18 +162,16 @@ async function runJob(event) {
 
   const payload = {
     enterprise: $('enterprise').value.trim(),
-    start_date: $('start_date').value,
-    end_date: $('end_date').value || null,
+    month: $('month').value,
     mode: $('mode').value,
     max_concurrency: parseInt($('max_concurrency').value, 10) || 2,
     reuse_existing: $('reuse_existing').checked,
     cache_enabled: $('cache_enabled').checked,
     fetch_seats: $('fetch_seats').checked,
     resolve_guids: $('resolve_guids').checked,
+    fetch_audit_log: $('fetch_audit_log').checked,
   };
   for (const id of [
-    'default_aic_user_level',
-    'aic_billing_dollar_assigned',
     'copilot_cost_business',
     'copilot_cost_enterprise',
     'credits_per_usd',
@@ -337,16 +357,15 @@ function renderConsolidated(data) {
     tile(String((data.periods || []).length), 'billing periods'),
     tile(fmt(data.seats_matched), 'with a licence'),
     tile(fmt(data.resolved_guids), 'GUIDs resolved'),
+    tile(fmt(data.suspended_users), 'suspended'),
+    tile(fmt(data.removed_users), 'removed'),
     tile(fmt(consumed), 'credits consumed'),
   ].join('');
 
   const columns = data.columns || [];
   const numeric = new Set([
     'gh_copilot_license_cost',
-    'default_aic_user_level',
-    'aic_billing_dollar_assigned',
     'aic_consumed',
-    'default_aic_usd',
     'aic_consumed_usd',
     'github_user_id',
   ]);
@@ -561,7 +580,7 @@ $('job-form').addEventListener('submit', runJob);
 $('presets').addEventListener('click', (e) => {
   if (e.target.dataset.preset) applyPreset(e.target.dataset.preset);
 });
-['start_date', 'end_date', 'mode', 'max_concurrency'].forEach((id) =>
+['month', 'mode', 'max_concurrency'].forEach((id) =>
   $(id).addEventListener('change', updateHint)
 );
 

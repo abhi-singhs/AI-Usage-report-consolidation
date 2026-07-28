@@ -14,6 +14,7 @@ from datetime import date
 from typing import Any, Callable
 
 from . import aggregate as agg
+from .audit import AuditLog, fetch_audit_log
 from .config import Settings, date_range, day_count, validate_enterprise, validate_range
 from .github_client import GitHubClient, GitHubError
 from .ratelimit import RateLimiter
@@ -44,6 +45,8 @@ class CollectResult:
     seats: SeatCollection = field(default_factory=SeatCollection)
     scim_users: dict[str, ScimUser] = field(default_factory=dict)
     scim_summary: dict[str, Any] = field(default_factory=dict)
+    audit: AuditLog = field(default_factory=AuditLog)
+    audit_summary: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -57,6 +60,7 @@ class CollectResult:
             "schema": self.schema.as_dict(),
             "seats": self.seats.summary(),
             "scim": self.scim_summary,
+            "audit": self.audit_summary,
         }
 
 
@@ -78,9 +82,9 @@ async def _enrich(
     result: CollectResult,
     notify: Callable[..., None],
 ) -> None:
-    """Add Copilot licence data and de-obfuscate GUID logins.
+    """Add Copilot licence data, audit history and de-obfuscated GUID logins.
 
-    Both sources are best-effort: a token that cannot read them degrades the
+    All three sources are best-effort: a token that cannot read them degrades the
     consolidated export to blank columns plus a warning, never a failed job.
     """
     if settings.fetch_seats:
@@ -96,6 +100,44 @@ async def _enrich(
             notify("seats_error", message=message)
         else:
             notify("seats_done", seats=len(result.seats.seats))
+
+    if settings.fetch_audit_log:
+        since = settings.audit_since(result.start_date)
+        notify(
+            "phase",
+            phase="audit",
+            message="Reading enterprise audit log for suspended and removed users"
+            + (f" since {since}" if since else ""),
+        )
+        result.audit = await fetch_audit_log(
+            client,
+            result.enterprise,
+            since=since,
+            max_pages=settings.audit_log_max_pages,
+            on_progress=lambda action, total: notify(
+                "audit_progress", action=action, events=total
+            ),
+        )
+        result.audit_summary = result.audit.summary()
+        if result.audit.error:
+            message = (
+                f"Enterprise audit log unavailable: {result.audit.error} "
+                "The audit log API needs a classic PAT with the read:audit_log scope; "
+                "suspension dates and recovered usernames will be blank."
+            )
+            result.warnings.append(message)
+            notify("audit_error", message=message)
+        else:
+            if result.audit.truncated:
+                message = (
+                    "Audit log history was truncated at "
+                    f"{settings.audit_log_max_pages} page(s) for "
+                    f"{', '.join(result.audit.truncated)}; raise AUDIT_LOG_MAX_PAGES or "
+                    "shorten AUDIT_LOG_LOOKBACK_DAYS for the full picture."
+                )
+                result.warnings.append(message)
+                notify("audit_truncated", message=message)
+            notify("audit_done", **result.audit_summary)
 
     if not settings.resolve_guids or not result.schema.user_column:
         return
