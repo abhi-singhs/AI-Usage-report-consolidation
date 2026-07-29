@@ -170,6 +170,14 @@ pre {
   padding: 8px 12px; border-radius: 4px; font-size: 12.5px; margin-bottom: 10px;
 }
 
+.disclaimer {
+  border-bottom: 1px solid rgba(210,153,34,.45);
+  background: rgba(210,153,34,.12);
+  color: var(--text);
+  padding: 9px 22px; font-size: 12.5px; line-height: 1.45;
+}
+.disclaimer strong { color: var(--amber); }
+
 /* licence roster */
 tbody tr.status-licensed_idle td:nth-child(3) { color: var(--amber); }
 tbody tr.status-usage_unlicensed td:nth-child(3) { color: var(--red, #f85149); }
