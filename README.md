@@ -23,6 +23,9 @@ download the artifact, parse it. This tool handles that whole dance, including r
                                                 └───────────────┘
 ```
 
+For a full walkthrough of the design — every API used, why, and how the two sides are joined —
+see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 ---
 
 ## Quick start
