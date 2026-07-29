@@ -13,6 +13,7 @@ const state = {
   userStatus: '',
   userSearch: '',
   token: '',
+  today: '',
   timer: null,
 };
 
@@ -54,8 +55,13 @@ async function loadHealth() {
         $('include_roster').checked = h.defaults.include_roster;
       }
     }
-    $('end_date').max = h.today;
-    $('start_date').max = h.today;
+    state.today = h.today;
+    const currentMonth = h.today.slice(0, 7);
+    $('month').max = currentMonth;
+    if (!$('month').value || $('month').value > currentMonth) {
+      $('month').value = currentMonth;
+    }
+    updateHint();
     if (h.token_configured && h.token && h.token.ok) {
       el.className = 'health ok';
       el.textContent = `token ok - ${h.token.remaining}/${h.token.limit} API calls left - ${h.api_url}`;
@@ -74,40 +80,54 @@ async function loadHealth() {
   }
 }
 
-// ---------------------------------------------------------------- presets
+// ---------------------------------------------------------------- month
+
+/** The UTC dates covered by the selected month, with the end clamped to today. */
+function selectedRange() {
+  const value = $('month').value;
+  if (!value) return null;
+  const [year, month] = value.split('-').map(Number);
+  if (!year || !month) return null;
+  const start = iso(new Date(Date.UTC(year, month - 1, 1)));
+  const lastDay = iso(new Date(Date.UTC(year, month, 0)));
+  if (state.today && start > state.today) return null;
+  const end = state.today && lastDay > state.today ? state.today : lastDay;
+  return { start, end, partial: end < lastDay };
+}
 
 function applyPreset(kind) {
-  const today = new Date();
-  let start, end = today;
-  if (kind === 'mtd') {
-    start = new Date(today.getFullYear(), today.getMonth(), 1);
-  } else if (kind === 'lastmonth') {
-    start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    end = new Date(today.getFullYear(), today.getMonth(), 0);
-  } else {
-    const days = parseInt(kind, 10);
-    start = new Date(today.getTime() - (days - 1) * 86400000);
-  }
-  $('start_date').value = iso(start);
-  $('end_date').value = iso(end);
+  // Built in UTC: a local-midnight Date rolls back a day once serialised for
+  // anyone east of UTC, which would silently pick the previous month.
+  const today = state.today ? new Date(state.today + 'T00:00:00Z') : new Date();
+  const offset = kind === 'last' ? -1 : 0;
+  const first = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + offset, 1));
+  $('month').value = iso(first).slice(0, 7);
   updateHint();
 }
 
 function updateHint() {
-  const s = $('start_date').value;
-  const e = $('end_date').value || s;
   const hint = $('plan-hint');
-  if (!s) { hint.textContent = ''; return; }
-  const days = Math.floor((new Date(e) - new Date(s)) / 86400000) + 1;
-  if (days <= 0) { hint.textContent = 'End date is before start date.'; return; }
+  const label = $('month-range');
+  const range = selectedRange();
+  if (!range) {
+    label.textContent = '';
+    hint.textContent = $('month').value ? 'That month is in the future.' : '';
+    return;
+  }
+
+  const days = Math.round((Date.parse(range.end) - Date.parse(range.start)) / 86400000) + 1;
+  label.textContent =
+    `${range.start} to ${range.end} - ${days} day${days === 1 ? '' : 's'}` +
+    (range.partial ? ' (month still in progress)' : '');
+
   const mode = $('mode').value;
   if (mode === 'per-day') {
     const conc = Math.max(1, parseInt($('max_concurrency').value, 10) || 1);
-    hint.textContent = `${days} day(s) - ${days} separate exports at concurrency ${conc}. This can take a while.`;
+    hint.textContent = `${days} separate exports at concurrency ${conc}. This can take a while.`;
   } else if (mode === 'range') {
-    hint.textContent = `${days} day(s) - 1 export, aggregated locally by date column.`;
+    hint.textContent = '1 export, aggregated locally by date column.';
   } else {
-    hint.textContent = `${days} day(s) - 1 export first; falls back to ${days} daily exports only if needed.`;
+    hint.textContent = `1 export first; falls back to ${days} daily exports only if needed.`;
   }
 }
 
@@ -118,10 +138,16 @@ async function runJob(event) {
   setError('');
   state.token = $('token').value.trim();
 
+  const range = selectedRange();
+  if (!range) {
+    setError('Pick a month to report on.');
+    return;
+  }
+
   const payload = {
     enterprise: $('enterprise').value.trim(),
-    start_date: $('start_date').value,
-    end_date: $('end_date').value || null,
+    start_date: range.start,
+    end_date: range.end,
     mode: $('mode').value,
     max_concurrency: parseInt($('max_concurrency').value, 10) || 2,
     reuse_existing: $('reuse_existing').checked,
@@ -536,7 +562,7 @@ $('job-form').addEventListener('submit', runJob);
 $('presets').addEventListener('click', (e) => {
   if (e.target.dataset.preset) applyPreset(e.target.dataset.preset);
 });
-['start_date', 'end_date', 'mode', 'max_concurrency'].forEach((id) =>
+['month', 'mode', 'max_concurrency'].forEach((id) =>
   $(id).addEventListener('change', updateHint)
 );
 
@@ -571,6 +597,6 @@ window.addEventListener('resize', () => {
   if (state.result) drawChart(state.result.days || []);
 });
 
-applyPreset('7');
+applyPreset('this');
 loadHealth();
 updateHint();

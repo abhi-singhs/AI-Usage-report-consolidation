@@ -104,9 +104,11 @@ For a `ghe.com` tenant, set `GITHUB_API_URL=https://api.SUBDOMAIN.ghe.com`.
 
 ## The UI
 
-**Filters** — enterprise slug, start/end date (plus last 7/30/90 days, this month, last month
-presets), collection mode, concurrency, and toggles for reusing existing exports and the local
-cache.
+**Filters** — enterprise slug, the month to report on (with *This month* / *Last month* shortcuts),
+collection mode, concurrency, and toggles for reusing existing exports and the local cache.
+Reporting is a month at a time because the licence export GitHub offers is capped at 31 days, so
+a calendar month is the largest window that still yields an exact historical roster. The current
+month is clamped to today. The CLI still takes arbitrary `--start`/`--end` dates.
 
 **Progress** — a live SSE stream drives the progress bar, current phase, a per-day cell grid in
 per-day mode, a rate-limit meter (remaining budget, reset countdown, active pauses, retry count)

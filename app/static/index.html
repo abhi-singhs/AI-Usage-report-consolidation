@@ -28,16 +28,15 @@
       </label>
 
       <div class="presets" id="presets">
-        <button type="button" data-preset="7">Last 7 days</button>
-        <button type="button" data-preset="30">Last 30 days</button>
-        <button type="button" data-preset="90">Last 90 days</button>
-        <button type="button" data-preset="mtd">This month</button>
-        <button type="button" data-preset="lastmonth">Last month</button>
+        <button type="button" data-preset="this">This month</button>
+        <button type="button" data-preset="last">Last month</button>
       </div>
 
       <div class="row">
-        <label>Start date <input type="date" id="start_date" required /></label>
-        <label>End date <input type="date" id="end_date" /></label>
+        <label>Month
+          <input type="month" id="month" required />
+          <small id="month-range"></small>
+        </label>
       </div>
 
       <div class="row">
