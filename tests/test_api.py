@@ -40,12 +40,68 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
     monkeypatch.setenv("CACHE_ENABLED", "false")
     monkeypatch.setenv("REUSE_EXISTING", "false")
+    monkeypatch.setenv("INCLUDE_ROSTER", "false")
     monkeypatch.setenv("REQUEST_MIN_INTERVAL", "0")
     monkeypatch.setenv("CREATE_MIN_INTERVAL", "0")
     monkeypatch.setenv("POLL_INITIAL_INTERVAL", "0.5")
     monkeypatch.setattr(jobstore, "JOBS_DIR", tmp_path / "jobs")
 
     api = FakeGitHub(rows_for=dated_rows)
+
+    async def patched(settings, enterprise, start, end=None, **kwargs):
+        kwargs["transport"] = api.transport()
+        return await real_collect(settings, enterprise, start, end, **kwargs)
+
+    monkeypatch.setattr(jobstore, "collect", patched)
+    jobstore.STORE = jobstore.JobStore()
+
+    with TestClient(main.app) as test_client:
+        test_client.fake = api
+        yield test_client
+
+
+@pytest.fixture
+def roster_client(monkeypatch, tmp_path):
+    """A client whose enterprise has three Copilot licences but only one active user."""
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
+    monkeypatch.setenv("CACHE_ENABLED", "false")
+    monkeypatch.setenv("REUSE_EXISTING", "false")
+    monkeypatch.setenv("INCLUDE_ROSTER", "true")
+    monkeypatch.setenv("LEDGER_ENABLED", "false")
+    monkeypatch.setenv("REQUEST_MIN_INTERVAL", "0")
+    monkeypatch.setenv("CREATE_MIN_INTERVAL", "0")
+    monkeypatch.setenv("POLL_INITIAL_INTERVAL", "0.5")
+    monkeypatch.setattr(jobstore, "JOBS_DIR", tmp_path / "jobs")
+
+    def licences(_start, _end):
+        return [
+            {
+                "date": "2026-07-01",
+                "product": "copilot",
+                "sku": "copilot_enterprise_seat",
+                "unit_type": "user_month",
+                "quantity": "1",
+                "net_amount": "39",
+                "username": login,
+                "organization": "acme",
+            }
+            for login in ("ana", "bo", "cy")
+        ]
+
+    api = FakeGitHub(
+        rows_for=dated_rows,
+        license_rows_for=licences,
+        seats=[
+            {
+                "assignee": {"login": login, "id": index, "node_id": f"U_{index}"},
+                "organization": {"login": "acme", "id": 1},
+                "plan_type": "enterprise",
+                "created_at": "2026-06-01T00:00:00Z",
+            }
+            for index, login in enumerate(("ana", "bo", "cy"), start=1)
+        ],
+    )
 
     async def patched(settings, enterprise, start, end=None, **kwargs):
         kwargs["transport"] = api.transport()
@@ -213,3 +269,61 @@ def test_job_result_survives_a_store_reset(client):
     reloaded = client.get(f"/api/jobs/{job['id']}/result")
     assert reloaded.status_code == 200
     assert reloaded.json()["totals"]["rows"] == 5
+
+
+# ------------------------------------------------------------- licence roster
+
+
+def test_users_endpoint_lists_zero_usage_licence_holders(roster_client):
+    job = start(roster_client)
+    wait_for(roster_client, job["id"])
+
+    body = roster_client.get(f"/api/jobs/{job['id']}/users").json()
+    by_login = {u["login"]: u for u in body["users"]}
+
+    assert set(by_login) == {"ana", "bo", "cy"}
+    assert by_login["ana"]["status"] == "licensed_active"
+    assert by_login["bo"]["status"] == "licensed_idle"
+    assert by_login["bo"]["credits"] == 0
+    assert body["totals"]["licensed"] == 3
+    assert body["totals"]["licensed_idle"] == 2
+
+
+def test_users_endpoint_filters_by_status(roster_client):
+    job = start(roster_client)
+    wait_for(roster_client, job["id"])
+
+    body = roster_client.get(
+        f"/api/jobs/{job['id']}/users?status=licensed_idle"
+    ).json()
+    assert {u["login"] for u in body["users"]} == {"bo", "cy"}
+
+
+def test_users_csv_download(roster_client):
+    job = start(roster_client)
+    wait_for(roster_client, job["id"])
+
+    response = roster_client.get(f"/api/jobs/{job['id']}/download?view=users&format=csv")
+    assert response.status_code == 200
+    assert "users.csv" in response.headers["content-disposition"]
+    body = response.text
+    assert body.startswith("display_name,login,user_id,status")
+    assert "bo,bo,2,licensed_idle" in body
+
+
+def test_roster_survives_a_store_reset(roster_client):
+    job = start(roster_client)
+    wait_for(roster_client, job["id"])
+    jobstore.STORE = jobstore.JobStore()
+
+    body = roster_client.get(f"/api/jobs/{job['id']}/users").json()
+    assert body["totals"]["licensed"] == 3
+    assert {u["login"] for u in body["users"]} == {"ana", "bo", "cy"}
+
+
+def test_roster_is_summarised_on_the_job_snapshot(roster_client):
+    job = start(roster_client)
+    snap = wait_for(roster_client, job["id"])
+    assert snap["roster"]["licensed_users"] == 3
+    assert "license_report" in snap["roster"]["sources"]
+    assert "copilot_seats" in snap["roster"]["sources"]

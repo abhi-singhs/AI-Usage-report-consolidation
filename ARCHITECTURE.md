@@ -1,0 +1,548 @@
+# How it works
+
+This tool answers two different questions about GitHub Copilot in an enterprise, from two
+different families of API, and joins the answers together:
+
+| Question | Source family | Nature |
+| --- | --- | --- |
+| **Who consumed AI credits, and how many?** | Usage report exports | Metered — only emits rows for activity that happened |
+| **Who held a Copilot licence?** | Entitlement APIs + licence line items | Roster — exists whether or not the person did anything |
+
+Asking only the first question is the mistake this tool exists to correct. The `ai_credit` usage
+report has no row for a user who held a licence all month and never opened Copilot, so on its own
+it can never tell you which licences are being wasted. Everything below is in service of getting a
+trustworthy left side for that join, and of keeping a person identifiable across renames and
+deprovisioning.
+
+---
+
+## Contents
+
+1. [Module map](#module-map)
+2. [Part 1 — the usage side](#part-1--the-usage-side)
+3. [Part 2 — the entitlement side](#part-2--the-entitlement-side)
+4. [Part 3 — identity resolution](#part-3--identity-resolution)
+5. [Part 4 — consolidation](#part-4--consolidation)
+6. [Outputs](#outputs)
+7. [On-disk state](#on-disk-state)
+8. [Failure modes](#failure-modes)
+9. [Limits and deliberate tradeoffs](#limits-and-deliberate-tradeoffs)
+10. [Token permissions](#token-permissions)
+
+---
+
+## Module map
+
+```
+app/
+  config.py        Settings (env + per-request overrides), date validation, paths
+  ratelimit.py     Shared pacing, primary + secondary rate limit handling, backoff
+  github_client.py Async HTTP with retries; artifact download
+  reports.py       The usage report export dance: create -> poll -> download -> parse
+  roster.py        Licence roster from four sources
+  identity.py      The identity ledger: who is who, across renames and SCIM IDs
+  aggregate.py     Schema detection, per-day rollup, and the roster-usage join
+  engine.py        Orchestration: collection strategy + roster pass
+  jobs.py          In-memory job runner, SSE event bus, disk persistence
+  main.py          FastAPI routes + static UI
+  cli.py           Headless equivalent
+  static/          Dependency-free browser UI
+```
+
+The dependency direction is one-way: `main`/`cli` → `jobs` → `engine` → {`reports`, `roster`} →
+{`github_client`, `identity`} → `ratelimit`/`config`. `aggregate` is a leaf that everything reads
+from and nothing in it reaches back out — which is why `roster.py` imports from `aggregate.py` and
+never the reverse.
+
+```mermaid
+flowchart TD
+    UI[UI / CLI] --> JOBS[jobs.py]
+    JOBS --> ENG[engine.collect]
+    ENG --> REP[reports.fetch_export<br/>ai_credit]
+    ENG --> ROS[roster.build_roster]
+    ROS --> REP2[reports.fetch_export<br/>detailed]
+    ROS --> SEATS[copilot/billing/seats]
+    ROS --> LIC[consumed-licenses]
+    ROS --> SCIM[scim/v2/.../Users]
+    REP2 --> LED[(identity ledger)]
+    SEATS --> LED
+    LIC --> LED
+    SCIM --> LED
+    LED --> RST[Roster: SeatRecord per person]
+    REP --> JOIN[aggregate.user_report]
+    RST --> JOIN
+    JOIN --> OUT[licensed_active / licensed_idle / usage_unlicensed]
+```
+
+---
+
+## Part 1 — the usage side
+
+### The export API is asynchronous
+
+Usage data is not a plain `GET`. You ask GitHub to build an export, poll until it is ready, then
+download a pre-signed artifact. All three calls live in `reports.py`.
+
+```
+POST /enterprises/{enterprise}/settings/billing/reports
+     {"report_type": "ai_credit", "start_date": "2026-07-01",
+      "end_date": "2026-07-31", "send_email": false}
+  → 202 {"id": "...", "status": "processing", "download_urls": []}
+
+GET  /enterprises/{enterprise}/settings/billing/reports/{id}          ← poll
+  → 200 {"status": "completed", "download_urls": ["https://..."]}
+
+GET  /enterprises/{enterprise}/settings/billing/reports               ← list, for reuse
+  → 200 {"usage_report_exports": [...]}
+```
+
+All requests carry `Accept: application/vnd.github+json` and
+`X-GitHub-Api-Version: 2026-03-10` (`config.API_VERSION`).
+
+`report_type` accepts four values. This tool uses two of them:
+
+| Type | Used for | Contains |
+| --- | --- | --- |
+| `ai_credit` | The usage side | Per-user, per-day, per-model AI credit consumption |
+| `detailed` | The entitlement side | All billable line items including Copilot **licence** charges, with `username` |
+| `summarized` | not used | Same as detailed without `username` / `workflow_path` |
+| `premium_request` | not used | — |
+
+### Polling
+
+`wait_for_export` polls with exponential backoff — `POLL_INITIAL_INTERVAL` (3s) growing by 1.5×
+up to `POLL_MAX_INTERVAL` (20s), giving up after `POLL_TIMEOUT` (900s). A `status` of `failed`
+raises immediately rather than waiting out the timeout.
+
+### Downloading
+
+`download_urls` are pre-signed blob URLs. Some object stores **reject** a request carrying an
+`Authorization` header, so `GitHubClient.download` tries anonymously first and only retries with
+credentials on a 401/403.
+
+### Parsing
+
+The artifact format is not guaranteed, so `parse_payloads` sniffs rather than assumes:
+
+- **Container** — gzip (`\x1f\x8b`), zip (`PK\x03\x04`, each member parsed separately), or raw.
+- **Body** — a JSON array, a JSON object (unwrapped by looking for `usageItems`, `usage_items`,
+  `items`, `data`, `rows`, `records`, `usage`), JSON Lines, or CSV.
+
+Keys are stripped of whitespace and BOM. The ordered union of headers across every file is kept
+alongside the rows, so nothing is silently dropped when a new column appears.
+
+### Schema detection
+
+Column names in this report have changed before, so `aggregate.detect_schema` discovers them at
+runtime rather than hard-coding. Names are normalised (lowercased, non-alphanumerics stripped)
+before comparison, so `Unit Type`, `unit_type` and `unitType` are the same thing.
+
+| Role | How it is found |
+| --- | --- |
+| **date** | A candidate name (`date`, `usage_date`, `day`, `timestamp`, …) that actually parses as a date in the sample; otherwise the first column where every sampled value parses as a date |
+| **credit** | The best-named numeric column (`ai_credits`, `credits`, `quantity`, `net_amount`, …), else the first summable numeric column |
+| **measures** | Every fully-numeric column, minus a deny-list of things that are meaningless to sum (`unit_price`, `rate`, `multiplier`, `id`) |
+| **dimensions** | Non-numeric columns with low cardinality, or a known dimension name; known names are listed first so the UI offers useful group-by options |
+| **user** | The best-named dimension (`username`, `user`, `login`, `actor`, `email`) |
+
+Dates are parsed leniently: ISO, ISO datetime with `Z`, `MM/DD/YYYY`, `DD/MM/YYYY`, `YYYY/MM/DD`,
+`DD-Mon-YYYY`, `Mon DD, YYYY`, `YYYYMMDD`, and 10/13-digit epochs. Numbers tolerate currency
+symbols, thousands separators and accounting-style `(123)` negatives.
+
+### Collection strategy
+
+`engine.collect` supports three modes, because the export does not always carry a usable per-row
+date:
+
+| Mode | Behaviour |
+| --- | --- |
+| `auto` *(default)* | One export for the range. Aggregate locally if the rows carry a usable date; otherwise fall back to one export per day |
+| `range` | Always one export, never fan out |
+| `per-day` | Always one export per day |
+
+`_needs_per_day` triggers the fallback when there is no date column at all, or when every row
+collapses onto a single date across a multi-day range. In per-day mode each day's rows are tagged
+with `__date` so they attribute correctly even with no date column, and failures are collected
+per-day rather than aborting the run.
+
+### Rate limiting
+
+One `RateLimiter` is shared by every request in a job, so a 403 seen by one worker parks all of
+them. It handles three separate concerns:
+
+- **Pacing** — a minimum interval between any two requests (`REQUEST_MIN_INTERVAL`, 0.15s) and a
+  longer one between export creations (`CREATE_MIN_INTERVAL`, 1.0s), plus a concurrency semaphore.
+- **Primary limits** — reads `x-ratelimit-remaining` / `x-ratelimit-reset` from every response and
+  proactively parks all callers until the reset when remaining drops to `RATE_LIMIT_FLOOR` (25).
+- **Secondary limits** — honours `retry-after` on 403/429, and treats a 403 whose body mentions a
+  rate limit as one. Everything else in `{408, 429, 500, 502, 503, 504}` gets jittered exponential
+  backoff up to `MAX_RETRIES`.
+
+Every pause and retry is emitted as an event, which is what drives the live rate-limit meter.
+
+### Caching
+
+Parsed rows are cached on disk under a key of
+`sha256(api_url | enterprise | report_type | start | end)`. **`report_type` is part of the key** —
+without it a `detailed` export would be served from an `ai_credit` cache entry for the same window.
+Separately, `REUSE_EXISTING` will adopt an already-completed export on GitHub's side that matches
+the same type and exact range, avoiding a rebuild entirely.
+
+---
+
+## Part 2 — the entitlement side
+
+`roster.build_roster` consults four sources in order. Each one is independently switchable and
+independently failure-tolerant.
+
+### 1. The `detailed` export — historical licence rows
+
+This is the only source that is both **per-user** and **retrospective**, so it is the only one that
+can answer "who held a seat *last* month". It is fetched through the same
+`reports.fetch_export` machinery, just with `report_type="detailed"`.
+
+Rows look like:
+
+```
+date, product, sku, quantity, unit_type, gross_amount, discount_amount,
+net_amount, username, organization, repository, cost_center_name, workflow_path
+```
+
+Both Copilot licences and Copilot AI-credit consumption appear here under `product: copilot`, so
+they have to be told apart. `is_copilot_license_row` applies a deny-list before an allow-list, so a
+usage row can never be miscounted as a seat and inflate the roster:
+
+```python
+if "copilot" not in blob:                              return False   # product+sku+unit_type
+if any(h in sku or h in unit for h in _USAGE_HINTS):   return False   # credit, premiumrequest, token…
+return any(h in blob for h in _LICENCE_HINTS) or sku.startswith("copilot")
+                                                                      # seat, licen, subscription, usermonth
+```
+
+From the matching rows it derives, per user: the set of distinct `date` values (→ `licensed_days`),
+the summed `net_amount` (→ `license_cost`), and the billed `organization`. Because a seat shared
+across organisations is billed once, the `organization` column here is also how you find out *which*
+org was charged for a given user.
+
+**31-day cap.** GitHub limits the detailed report to 31 days. Longer ranges skip this source with an
+explicit warning rather than failing, and fall back to the live seat roster. This is why the UI
+selects one calendar month at a time.
+
+### 2. Copilot seats — the live roster and the stable ID
+
+```
+GET /enterprises/{enterprise}/copilot/billing/seats?per_page=100&page=N
+  → {"total_seats": 512,
+     "seats": [{
+       "assignee": {"login": "ana", "id": 12345, "node_id": "U_…"},
+       "organization": {"login": "acme-eng"},
+       "assigning_team": {...},
+       "plan_type": "enterprise",
+       "created_at": "2026-06-15T00:00:00Z",
+       "pending_cancellation_date": null,
+       "last_activity_at": "2026-07-28T10:12:00Z",
+       "last_activity_editor": "vscode"}]}
+```
+
+Authoritative for *now*, and the source of `assignee.id` — the immutable numeric user ID that the
+whole identity ledger hangs off. It also supplies plan, seat start date, pending cancellation and
+last activity.
+
+For anyone the licence export did not cover, `licensed_days` is computed from the seat window
+intersected with the report window:
+
+```python
+first = max(window_start, seat_created_at or window_start)
+last  = min(window_end,   pending_cancellation_date or window_end)
+days  = max(0, (last - first).days + 1)
+```
+
+Every run also writes a raw snapshot to `out/identity/seats-<slug>-<date>.json`. The seats API is a
+point-in-time view with no history, so these snapshots are what make past months reconstructable
+later.
+
+### 3. Consumed licences — the IdP identity
+
+```
+GET /enterprises/{enterprise}/consumed-licenses?per_page=100&page=N
+  → {"total_seats_consumed": 480, "total_seats_purchased": 500,
+     "users": [{
+       "github_com_login": "ana",
+       "github_com_name": "Ana Diaz",
+       "github_com_saml_name_id": "ana@acme.com",          ← survives a login change
+       "github_com_verified_domain_emails": ["ana@acme.com"],
+       "github_com_member_roles": ["acme-eng:Member"],     ← org parsed off the prefix
+       "license_type": "..."}]}
+```
+
+Used purely for identity enrichment. `github_com_saml_name_id` is the IdP identity, which persists
+across a GitHub login rename and is therefore a bridge back to a person whose handle has changed.
+
+### 4. SCIM users — the deprovisioned-EMU bridge
+
+```
+GET /scim/v2/enterprises/{enterprise}/Users?startIndex=1&count=100
+  → {"totalResults": 480, "startIndex": 1, "itemsPerPage": 100,
+     "Resources": [{
+       "id": "7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f",   ← replaces a removed user's login
+       "externalId": "ana@acme.com",
+       "userName": "ana_acme",
+       "displayName": "Ana Diaz",
+       "emails": [{"value": "ana@acme.com", "primary": true}],
+       "active": false}]}
+```
+
+Note the **different pagination dialect** — SCIM uses 1-based `startIndex`/`count`, not
+`page`/`per_page`, so it has its own loop. On a non-EMU enterprise this 404s, which is treated as
+"no SCIM data" rather than an error.
+
+This is the source that makes a deprovisioned user traceable: the opaque identifier that replaced
+their login *is* the SCIM `id`, so matching on it recovers the real name.
+
+### Pagination guard
+
+`_paginate` walks `page=1,2,3…` until a short page, capped at `MAX_PAGES` (200) × `PER_PAGE` (100)
+= 20,000 records, so a pathological response cannot loop forever.
+
+---
+
+## Part 3 — identity resolution
+
+### Why a login is not a key
+
+Three separate things break login-based joins:
+
+1. **Renames** — a user changes their handle; old reports keep the old one.
+2. **Deprovisioning** — an EMU account's login is replaced by an opaque SCIM identifier, orphaning
+   every row generated afterwards.
+3. **Recycling** — a released handle is reassigned to a new joiner, so the same string means two
+   different people at different times.
+
+The stable identifiers are the numeric GitHub user ID, the SAML NameID and the SCIM ID. The ledger
+(`identity.py`) is keyed on those and persists to `out/identity/ledger-<slug>.json`.
+
+### The record
+
+```python
+Identity(user_id, login, name, saml_name_id, scim_id, scim_external_id,
+         emails, aliases, organizations, active, sources, first_seen, last_seen)
+```
+
+`aliases` accumulates every login ever seen for that person, which is what makes a historical
+report row resolvable years later.
+
+`Identity.key` is the first present of `id:{user_id}` → `saml:` → `scim:{externalId}` →
+`scimid:` → `login:`. It can **upgrade** when a stronger identifier is learned later, so records get
+re-keyed as evidence arrives.
+
+### Lookup is tiered
+
+`resolve()` consults an alias index built in four tiers, weakest first, where a later tier displaces
+an earlier one:
+
+```
+email  <  former login (aliases)  <  current login  <  strong identifier
+```
+
+That ordering is what stops a departed user's stale alias out-ranking the current holder of a
+recycled handle — otherwise a new joiner's credits get billed to whoever had the handle before them.
+
+`resolve()` also has a forgiving fallback that matches an email local part (`dee@acme.com` → `dee`),
+which is useful for a human searching the UI. Merging deliberately passes `strict=True` to skip it,
+because a guess is fine for a lookup and unacceptable for fusing two records.
+
+### The merge rule
+
+`_conflicts` decides whether two records are different people:
+
+```python
+if both carry user_id:  return user_ids differ        # immutable, decisive both ways
+for field in (saml_name_id, scim_external_id, scim_id):
+    if both present and equal:  return False          # agreement wins outright
+    if both present:            disagreements += 1
+return disagreements > 0
+```
+
+**Agreement beats disagreement**, because identifiers get re-issued but are never held by two people
+at once. A user whose SAML NameID changed in a domain migration still matches on their SCIM ID.
+
+**A login gets no vote at all.** It is tempting to treat a shared *current* login as proof of
+sameness — GitHub only lets one account hold a handle at a time — but this ledger holds *history*,
+and a departed user's record keeps its login claim forever. A recycled handle is therefore
+indistinguishable from a re-issued identity, so the login is not admitted as evidence.
+
+This buys an invariant that `_insert` relies on: **two records can only collide on a key by agreeing
+on the field that key is built from, and agreement never conflicts** — so a key collision always
+means "same person" and is safe to absorb rather than overwrite. There is an exhaustive test over
+every combination of the strong fields asserting no key-equal pair conflicts.
+
+`observe()` collects *all* records an observation links to and merges them into one survivor, since
+a single observation can be the bridge between records minted separately when neither was yet
+linkable. It drops any candidate that conflicts with an already-accepted one, because a weak match
+on two mutually-contradicting records proves nothing.
+
+### Performance
+
+`observe()` has a fast path that only touches the index incrementally, taken when nothing was
+removed, no key moved and no login was freed. Rebuilds are reserved for those three rare cases.
+Without it every observation rescanned the store, which made a roster pass quadratic. A full
+matching pass over a 50,000-identity ledger takes ~0.4s.
+
+---
+
+## Part 4 — consolidation
+
+`aggregate.user_report` performs the join. It is a **LEFT JOIN from the roster onto usage**, which
+is the whole point: the roster decides who appears, usage only decides what their number is.
+
+**Step 1 — bucket usage by resolved identity.** For each usage row, the username is resolved through
+the ledger *before* being used as a key:
+
+```python
+identity = ledger.resolve(raw_login)
+key = identity.key if identity else f"login:{raw_login.lower()}"
+```
+
+That single line is what reconnects `7f3c9d2a-…` to a real person. Credits, row counts, distinct
+active days and every detected measure accumulate per key.
+
+**Step 2 — emit one entry per roster seat**, attaching its usage bucket if there is one, then emit
+any usage bucket with no matching seat.
+
+**Step 3 — classify.**
+
+| Status | Meaning | Why it matters |
+| --- | --- | --- |
+| `licensed_active` | Held a licence, consumed credits | Normal |
+| `licensed_idle` | **Held a licence, consumed nothing** | The users the raw report cannot show — the reclaim list |
+| `usage_unlicensed` | Consumed credits, no licence row | Removed mid-cycle, or a roster source was unavailable |
+
+Each entry carries identity provenance alongside the numbers — `report_login` (what the export
+actually said), `identity_resolved` (whether that differed from the canonical login), `aliases`,
+`saml_name_id`, `scim_external_id` — so a row shown under a different name than the report used can
+be audited rather than taken on faith.
+
+Totals include `licensed`, `licensed_active`, `licensed_idle`, `usage_unlicensed` and
+`identities_resolved`.
+
+### Reconciliation
+
+Because ledger merges can happen *after* seat records were created, `Roster.reconcile()` runs at the
+end of the roster pass: it re-resolves every seat record through the ledger, collapses records that
+now map to one person (max of `licensed_days`, sum of `license_cost`, union of orgs and sources) and
+re-keys the store. Without it, a person seen first in the licence export without a numeric ID and
+again in the seat roster with one would appear twice.
+
+Finally, any handle claimed by more than one identity is surfaced as a roster warning — the visible
+symptom of the one ambiguity the ledger refuses to guess at.
+
+---
+
+## Outputs
+
+### HTTP
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/health` | Token status, API base, defaults |
+| `GET` | `/api/exports?enterprise=…` | List the enterprise's exports |
+| `POST` | `/api/jobs` | Start a run |
+| `GET` | `/api/jobs/{id}` | Snapshot: status, phase, progress, warnings, roster summary |
+| `GET` | `/api/jobs/{id}/events` | SSE progress stream |
+| `POST` | `/api/jobs/{id}/cancel` | Cancel mid-flight |
+| `GET` | `/api/jobs/{id}/result` | Per-day rollup (`group_by`, `filter_<column>`) |
+| `GET` | `/api/jobs/{id}/users` | **Licence roster joined onto usage** (`status=licensed_idle,…`) |
+| `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true`, `view=users` |
+
+### CLI
+
+```bash
+# every licence holder for July, including those who used nothing
+python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 --users
+
+# just the wasted licences, as CSV
+python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
+  --users --status licensed_idle --format csv --out out/idle.csv
+```
+
+Progress goes to stderr and data to stdout. Exit codes: `0` success, `1` API/report failure,
+`2` bad input, `130` interrupted.
+
+### UI
+
+A dependency-free page: month picker, live SSE progress with a rate-limit meter, per-day chart and
+table with group-by, and a **Licence holders** tab with a status filter and a search box that also
+matches SCIM IDs and former logins.
+
+---
+
+## On-disk state
+
+| Path | Contents | Notes |
+| --- | --- | --- |
+| `out/cache/<hash>.json` | Parsed export rows | Keyed including `report_type` |
+| `out/jobs/<id>.json` | Job snapshot, rows, serialised roster | Lets a finished job survive a restart |
+| `out/identity/ledger-<slug>.json` | The identity ledger | Grows over time; self-heals duplicates on load |
+| `out/identity/seats-<slug>-<date>.json` | Raw seat snapshot per run | Makes past months reconstructable |
+
+`out/` is gitignored. **The ledger contains personal data** — names, emails, SAML NameIDs — so treat
+it with the same care as any HR-adjacent export.
+
+---
+
+## Failure modes
+
+The roster degrades one source at a time rather than all-or-nothing:
+
+| Failure | Behaviour |
+| --- | --- |
+| Detailed export unavailable / forbidden | Warning; live seat roster supplies entitlement |
+| Range longer than 31 days | Warning naming the cap; licence export skipped |
+| Seats API forbidden | Warning; licence export alone still produces a roster |
+| Consumed licences forbidden | Warning; identity enrichment is thinner |
+| SCIM 404 (non-EMU) | Treated as "no SCIM data", not an error |
+| No roster at all | Warning explaining that zero-usage holders cannot be listed |
+| A day fails in per-day mode | That day is recorded as failed; the rest of the run continues |
+
+Every one of these appears in the job's warnings and activity log, so a partial roster is never
+silently presented as a complete one.
+
+---
+
+## Limits and deliberate tradeoffs
+
+**Historical rosters need snapshots.** The seats API has no history. The detailed export covers past
+months but only 31 days at a time. For months where neither is available, the enterprise audit log
+carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
+`copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled`, which can be walked
+backwards from today's roster. Audit log retention is limited, which is the argument for letting the
+seat snapshots accumulate now.
+
+**One irreducible ambiguity.** Same handle, different SAML NameID, nothing else in common is either
+one person whose identity was re-issued or a handle that was released and reassigned. Nothing in the
+data distinguishes them. The ledger keeps them apart and warns, because a duplicate row is visible
+and recoverable whereas fusing two people silently erases one and misattributes their credits.
+Expect occasional "handle claimed by more than one identity" warnings around domain migrations.
+
+**SKU naming is the assumption to check first.** `is_copilot_license_row` is heuristic. If a roster
+comes back empty while the detailed export clearly returned rows, that function is the one place to
+adjust — and the warning it emits says exactly that.
+
+**Billing cycle vs calendar month.** Seats removed mid-cycle are still billed to the end of the
+cycle, so a licence can legitimately appear for someone who no longer has access.
+
+---
+
+## Token permissions
+
+The usage side needs enterprise billing access; the roster reads more. Missing scopes degrade
+individual sources rather than failing the run.
+
+| For | Classic PAT | Fine-grained PAT |
+| --- | --- | --- |
+| Usage + licence exports | `manage_billing:enterprise` | Enterprise → *Enterprise billing* (read) |
+| Copilot seats | `manage_billing:copilot` or `read:enterprise` | Enterprise → *Copilot Business* (read) |
+| Consumed licences | `read:enterprise` | Enterprise admin read |
+| EMU SCIM users | `scim:enterprise` | Enterprise → *SCIM provisioning* (read) |
+
+The token must belong to an enterprise owner or billing manager.

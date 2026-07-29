@@ -13,6 +13,7 @@ from typing import Any
 from . import aggregate as agg
 from .config import OUT_DIR, Settings, day_count, ensure_dirs, validate_enterprise, validate_range
 from .engine import Cancelled, CollectResult, collect
+from .roster import Roster
 
 JOBS_DIR = OUT_DIR / "jobs"
 MAX_LOG = 500
@@ -37,6 +38,7 @@ class Job:
     rate_limit: dict[str, Any] = field(default_factory=dict)
     log: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_LOG))
     days: dict[str, str] = field(default_factory=dict)
+    roster: dict[str, Any] | None = None
 
     result: CollectResult | None = field(default=None, repr=False)
     schema: agg.Schema | None = field(default=None, repr=False)
@@ -74,6 +76,7 @@ class Job:
             "rate_limit": self.rate_limit,
             "params": {k: v for k, v in self.params.items() if k != "token"},
             "days": self.days,
+            "roster": self.roster,
             "row_count": len(self.result.rows) if self.result else 0,
             "schema": self.schema.as_dict() if self.schema else None,
             "log": list(self.log),
@@ -135,6 +138,9 @@ class JobStore:
                         "snapshot": job.snapshot(),
                         "headers": job.result.headers,
                         "rows": job.result.rows,
+                        "roster_detail": (
+                            job.result.roster.as_dict() if job.result.roster else None
+                        ),
                     }
                 )
             )
@@ -159,10 +165,12 @@ class JobStore:
         job.exports = snap.get("exports", [])
         job.mode_used = snap.get("mode_used")
         job.days = snap.get("days", {})
+        job.roster = snap.get("roster")
         job.started_at = snap.get("started_at")
         job.finished_at = snap.get("finished_at")
         rows = payload.get("rows", [])
         headers = payload.get("headers", [])
+        roster_detail = payload.get("roster_detail")
         job.result = CollectResult(
             rows=rows,
             headers=headers,
@@ -170,6 +178,7 @@ class JobStore:
             start_date=job.params.get("start_date", ""),
             end_date=job.params.get("end_date", ""),
             mode_used=job.mode_used or "range",
+            roster=Roster.from_dict(roster_detail) if roster_detail else None,
         )
         job.schema = agg.detect_schema(rows, headers)
         job.result.schema = job.schema
@@ -190,6 +199,7 @@ _PHASE_LABELS = {
     "starting": "Starting",
     "range_export": "Building range export",
     "per_day": "Requesting daily exports",
+    "roster": "Building licence roster",
     "aggregating": "Aggregating",
 }
 
@@ -226,6 +236,15 @@ def _make_emitter(job: Job):
             job.add_log("info", f"Parsed {payload.get('rows')} rows for {label}")
         elif kind == "empty":
             job.add_log("warn", f"No data files returned for {label}")
+        elif kind == "roster_source":
+            source = payload.get("source")
+            if payload.get("ok"):
+                detail = ", ".join(
+                    f"{k}={v}" for k, v in payload.items() if k not in ("source", "ok")
+                )
+                job.add_log("info", f"Roster source {source}: {detail or 'ok'}")
+            else:
+                job.add_log("warn", f"Roster source {source} unavailable: {payload.get('error')}")
         elif kind == "fallback":
             job.add_log(
                 "warn",
@@ -271,18 +290,26 @@ async def _run(job: Job, settings: Settings) -> None:
             mode=params.get("mode", "auto"),
             emit=emit,
             cancel=job.cancel_event,
+            include_roster=params.get("include_roster"),
         )
         job.result = result
         job.schema = result.schema
         job.warnings = result.warnings
         job.exports = result.exports
         job.mode_used = result.mode_used
+        job.roster = result.roster.summary() if result.roster else None
         job.status = "completed"
         job.phase = "done"
         job.completed = job.total or 1
         job.total = job.total or 1
         job.message = f"Done - {len(result.rows)} rows"
         job.add_log("info", job.message)
+        if result.roster is not None:
+            job.add_log(
+                "info",
+                f"Licence roster: {len(result.roster.seats)} seat(s) from "
+                f"{', '.join(result.roster.sources) or 'no source'}",
+            )
         STORE.save(job)
     except Cancelled:
         job.status = "cancelled"
@@ -320,6 +347,11 @@ def start_job(settings: Settings, params: dict[str, Any]) -> Job:
         "days": day_count(start_d, end_d),
         "max_concurrency": settings.max_concurrency,
         "reuse_existing": settings.reuse_existing,
+        "include_roster": (
+            settings.include_roster
+            if params.get("include_roster") is None
+            else bool(params["include_roster"])
+        ),
     }
     job = STORE.create(clean)
     job.total = 1 if clean["mode"] != "per-day" else clean["days"]
@@ -333,6 +365,19 @@ def cancel_job(job_id: str) -> bool:
         return False
     job.cancel_event.set()
     return True
+
+
+def users_for(job: Job, *, filters=None) -> dict[str, Any]:
+    """Per-user licence roster joined onto usage for a finished job."""
+    if job.result is None:
+        return {"users": [], "roster": None, "totals": {}}
+    schema = job.schema or agg.detect_schema(job.result.rows, job.result.headers)
+    out = agg.user_report(job.result.rows, schema, job.result.roster, filters=filters)
+    out["enterprise"] = job.params.get("enterprise")
+    out["start_date"] = job.params.get("start_date")
+    out["end_date"] = job.params.get("end_date")
+    out["warnings"] = job.warnings
+    return out
 
 
 def result_for(job: Job, *, group_by=None, filters=None) -> dict[str, Any]:

@@ -170,6 +170,12 @@ pre {
   padding: 8px 12px; border-radius: 4px; font-size: 12.5px; margin-bottom: 10px;
 }
 
+/* licence roster */
+tbody tr.status-licensed_idle td:nth-child(3) { color: var(--amber); }
+tbody tr.status-usage_unlicensed td:nth-child(3) { color: var(--red, #f85149); }
+#user-table .pill { margin-left: 6px; font-size: 10px; vertical-align: middle; }
+#user-search { min-width: 220px; }
+
 @media (max-width: 720px) {
   .row { flex-direction: column; gap: 0; }
   main { padding: 12px; }

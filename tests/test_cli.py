@@ -35,6 +35,7 @@ def patched(monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     monkeypatch.setenv("CACHE_ENABLED", "false")
     monkeypatch.setenv("REUSE_EXISTING", "false")
+    monkeypatch.setenv("INCLUDE_ROSTER", "false")
     monkeypatch.setenv("REQUEST_MIN_INTERVAL", "0")
     monkeypatch.setenv("CREATE_MIN_INTERVAL", "0")
     monkeypatch.setenv("POLL_INITIAL_INTERVAL", "0.01")
@@ -116,3 +117,68 @@ def test_progress_goes_to_stderr(patched, capsys):
     captured = capsys.readouterr()
     assert "[starting]" in captured.err
     assert "[starting]" not in captured.out
+
+
+# --------------------------------------------------------- licence roster
+
+
+@pytest.fixture
+def patched_roster(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setenv("CACHE_ENABLED", "false")
+    monkeypatch.setenv("REUSE_EXISTING", "false")
+    monkeypatch.setenv("INCLUDE_ROSTER", "true")
+    monkeypatch.setenv("LEDGER_ENABLED", "false")
+    monkeypatch.setenv("REQUEST_MIN_INTERVAL", "0")
+    monkeypatch.setenv("CREATE_MIN_INTERVAL", "0")
+    monkeypatch.setenv("POLL_INITIAL_INTERVAL", "0.01")
+
+    api = FakeGitHub(
+        rows_for=dated_rows,
+        license_rows_for=lambda _s, _e: [
+            {
+                "date": "2026-07-01",
+                "product": "copilot",
+                "sku": "copilot_business_seat",
+                "unit_type": "user_month",
+                "quantity": "1",
+                "net_amount": "19",
+                "username": login,
+                "organization": "acme",
+            }
+            for login in ("ana", "bo")
+        ],
+    )
+
+    async def wrapper(settings, enterprise, start, end=None, **kwargs):
+        kwargs["transport"] = api.transport()
+        return await real_collect(settings, enterprise, start, end, **kwargs)
+
+    monkeypatch.setattr(cli, "collect", wrapper)
+    return api
+
+
+def test_users_table_shows_idle_licence_holders(patched_roster, capsys):
+    assert cli.main([*BASE_ARGS, "--users"]) == 0
+    out = capsys.readouterr().out
+    assert "licensed_active" in out
+    assert "licensed_idle" in out
+    assert "bo" in out
+
+
+def test_users_status_filter(patched_roster, capsys):
+    assert cli.main([*BASE_ARGS, "--users", "--status", "licensed_idle", "--format", "json"]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert [u["login"] for u in body["users"]] == ["bo"]
+
+
+def test_users_csv_output(patched_roster, capsys):
+    assert cli.main([*BASE_ARGS, "--users", "--format", "csv"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("display_name,login,user_id,status")
+    assert "ana" in out and "bo" in out
+
+
+def test_no_roster_flag_skips_the_licence_export(patched_roster, capsys):
+    assert cli.main([*BASE_ARGS, "--no-roster"]) == 0
+    assert patched_roster.created == 1

@@ -18,6 +18,7 @@ from .config import Settings, date_range, day_count, validate_enterprise, valida
 from .github_client import GitHubClient, GitHubError
 from .ratelimit import RateLimiter
 from .reports import ExportResult, ReportError, fetch_export
+from .roster import Roster, build_roster
 
 EventFn = Callable[[str, dict[str, Any]], None]
 
@@ -39,6 +40,7 @@ class CollectResult:
     enterprise: str = ""
     start_date: str = ""
     end_date: str = ""
+    roster: Roster | None = None
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -50,6 +52,7 @@ class CollectResult:
             "exports": self.exports,
             "warnings": self.warnings,
             "schema": self.schema.as_dict(),
+            "roster": self.roster.summary() if self.roster else None,
         }
 
 
@@ -75,13 +78,15 @@ async def collect(
     emit: EventFn | None = None,
     cancel: asyncio.Event | None = None,
     transport: Any | None = None,
+    include_roster: bool | None = None,
 ) -> CollectResult:
-    """Collect AI credit usage rows for the range."""
+    """Collect AI credit usage rows for the range, plus the licence roster."""
     slug = validate_enterprise(enterprise)
     start_d, end_d = validate_range(start, end)
     start_s, end_s = start_d.isoformat(), end_d.isoformat()
     span = day_count(start_d, end_d)
     mode = mode if mode in MODES else "auto"
+    want_roster = settings.include_roster if include_roster is None else include_roster
 
     def notify(kind: str, payload: dict[str, Any] | None = None, **extra: Any) -> None:
         if emit:
@@ -110,6 +115,33 @@ async def collect(
     async with GitHubClient(
         settings, limiter, transport=transport, on_event=lambda k, p: notify(k, p)
     ) as client:
+
+        async def finish() -> CollectResult:
+            """Attach the licence roster, then hand the result back."""
+            if want_roster:
+                check_cancel()
+                notify(
+                    "phase",
+                    phase="roster",
+                    message="Building the Copilot licence roster",
+                )
+                try:
+                    result.roster = await build_roster(
+                        client, slug, start_s, end_s, settings, emit=notify
+                    )
+                except (ReportError, GitHubError) as exc:
+                    result.warnings.append(f"Could not build the licence roster: {exc}")
+                else:
+                    result.warnings.extend(result.roster.warnings)
+                    if not result.roster.seats:
+                        result.warnings.append(
+                            "No Copilot licences were found, so zero-usage licence holders "
+                            "cannot be listed. Check the token has enterprise billing and "
+                            "read:enterprise access."
+                        )
+            notify("phase", phase="aggregating", message="Aggregating per day")
+            return result
+
         if mode != "per-day":
             check_cancel()
             notify(
@@ -137,8 +169,7 @@ async def collect(
                 result.headers = export.headers
                 result.schema = schema
                 result.mode_used = "range"
-                notify("phase", phase="aggregating", message="Aggregating per day")
-                return result
+                return await finish()
 
             result.warnings.append(f"Falling back to per-day exports because {reason}.")
             notify("fallback", reason=reason, days=span)
@@ -206,5 +237,4 @@ async def collect(
         result.headers = headers
         result.schema = agg.detect_schema(rows, headers)
         result.mode_used = "per-day"
-        notify("phase", phase="aggregating", message="Aggregating per day")
-        return result
+        return await finish()

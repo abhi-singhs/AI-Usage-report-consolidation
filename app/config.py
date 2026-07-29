@@ -13,10 +13,20 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "out"
 CACHE_DIR = OUT_DIR / "cache"
+IDENTITY_DIR = OUT_DIR / "identity"
 
 load_dotenv(ROOT / ".env")
 
+# Report types accepted by the usage report export API.
+REPORT_TYPES = ("detailed", "summarized", "premium_request", "ai_credit")
+
+# Usage: per-row AI credit consumption. Only emitted for users who consumed credits.
 REPORT_TYPE = "ai_credit"
+
+# Entitlement: the detailed report carries a per-user Copilot *license* line item, which
+# is what tells us who held a seat in a past month regardless of whether they used it.
+LICENSE_REPORT_TYPE = "detailed"
+
 API_VERSION = "2026-03-10"
 
 
@@ -69,6 +79,12 @@ class Settings:
     reuse_existing: bool = True
     cache_enabled: bool = True
     send_email: bool = False
+    include_roster: bool = True
+    license_report: bool = True
+    seat_roster: bool = True
+    consumed_licenses: bool = True
+    scim_lookup: bool = True
+    ledger_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -87,6 +103,12 @@ class Settings:
             http_timeout=max(5.0, _env_float("HTTP_TIMEOUT", 60.0)),
             reuse_existing=_env_bool("REUSE_EXISTING", True),
             cache_enabled=_env_bool("CACHE_ENABLED", True),
+            include_roster=_env_bool("INCLUDE_ROSTER", True),
+            license_report=_env_bool("LICENSE_REPORT", True),
+            seat_roster=_env_bool("SEAT_ROSTER", True),
+            consumed_licenses=_env_bool("CONSUMED_LICENSES", True),
+            scim_lookup=_env_bool("SCIM_LOOKUP", True),
+            ledger_enabled=_env_bool("LEDGER_ENABLED", True),
         )
 
     def merge(self, **overrides: Any) -> "Settings":
@@ -159,3 +181,4 @@ def day_count(start: date, end: date) -> int:
 def ensure_dirs() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    IDENTITY_DIR.mkdir(parents=True, exist_ok=True)

@@ -7,9 +7,13 @@ const state = {
   jobId: null,
   source: null,
   result: null,
+  users: null,
   filters: {},
   groupBy: [],
+  userStatus: '',
+  userSearch: '',
   token: '',
+  today: '',
   timer: null,
 };
 
@@ -47,9 +51,17 @@ async function loadHealth() {
       $('max_concurrency').value = h.defaults.max_concurrency;
       $('reuse_existing').checked = h.defaults.reuse_existing;
       $('cache_enabled').checked = h.defaults.cache_enabled;
+      if (h.defaults.include_roster !== undefined) {
+        $('include_roster').checked = h.defaults.include_roster;
+      }
     }
-    $('end_date').max = h.today;
-    $('start_date').max = h.today;
+    state.today = h.today;
+    const currentMonth = h.today.slice(0, 7);
+    $('month').max = currentMonth;
+    if (!$('month').value || $('month').value > currentMonth) {
+      $('month').value = currentMonth;
+    }
+    updateHint();
     if (h.token_configured && h.token && h.token.ok) {
       el.className = 'health ok';
       el.textContent = `token ok - ${h.token.remaining}/${h.token.limit} API calls left - ${h.api_url}`;
@@ -68,40 +80,54 @@ async function loadHealth() {
   }
 }
 
-// ---------------------------------------------------------------- presets
+// ---------------------------------------------------------------- month
+
+/** The UTC dates covered by the selected month, with the end clamped to today. */
+function selectedRange() {
+  const value = $('month').value;
+  if (!value) return null;
+  const [year, month] = value.split('-').map(Number);
+  if (!year || !month) return null;
+  const start = iso(new Date(Date.UTC(year, month - 1, 1)));
+  const lastDay = iso(new Date(Date.UTC(year, month, 0)));
+  if (state.today && start > state.today) return null;
+  const end = state.today && lastDay > state.today ? state.today : lastDay;
+  return { start, end, partial: end < lastDay };
+}
 
 function applyPreset(kind) {
-  const today = new Date();
-  let start, end = today;
-  if (kind === 'mtd') {
-    start = new Date(today.getFullYear(), today.getMonth(), 1);
-  } else if (kind === 'lastmonth') {
-    start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    end = new Date(today.getFullYear(), today.getMonth(), 0);
-  } else {
-    const days = parseInt(kind, 10);
-    start = new Date(today.getTime() - (days - 1) * 86400000);
-  }
-  $('start_date').value = iso(start);
-  $('end_date').value = iso(end);
+  // Built in UTC: a local-midnight Date rolls back a day once serialised for
+  // anyone east of UTC, which would silently pick the previous month.
+  const today = state.today ? new Date(state.today + 'T00:00:00Z') : new Date();
+  const offset = kind === 'last' ? -1 : 0;
+  const first = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + offset, 1));
+  $('month').value = iso(first).slice(0, 7);
   updateHint();
 }
 
 function updateHint() {
-  const s = $('start_date').value;
-  const e = $('end_date').value || s;
   const hint = $('plan-hint');
-  if (!s) { hint.textContent = ''; return; }
-  const days = Math.floor((new Date(e) - new Date(s)) / 86400000) + 1;
-  if (days <= 0) { hint.textContent = 'End date is before start date.'; return; }
+  const label = $('month-range');
+  const range = selectedRange();
+  if (!range) {
+    label.textContent = '';
+    hint.textContent = $('month').value ? 'That month is in the future.' : '';
+    return;
+  }
+
+  const days = Math.round((Date.parse(range.end) - Date.parse(range.start)) / 86400000) + 1;
+  label.textContent =
+    `${range.start} to ${range.end} - ${days} day${days === 1 ? '' : 's'}` +
+    (range.partial ? ' (month still in progress)' : '');
+
   const mode = $('mode').value;
   if (mode === 'per-day') {
     const conc = Math.max(1, parseInt($('max_concurrency').value, 10) || 1);
-    hint.textContent = `${days} day(s) - ${days} separate exports at concurrency ${conc}. This can take a while.`;
+    hint.textContent = `${days} separate exports at concurrency ${conc}. This can take a while.`;
   } else if (mode === 'range') {
-    hint.textContent = `${days} day(s) - 1 export, aggregated locally by date column.`;
+    hint.textContent = '1 export, aggregated locally by date column.';
   } else {
-    hint.textContent = `${days} day(s) - 1 export first; falls back to ${days} daily exports only if needed.`;
+    hint.textContent = `1 export first; falls back to ${days} daily exports only if needed.`;
   }
 }
 
@@ -112,14 +138,21 @@ async function runJob(event) {
   setError('');
   state.token = $('token').value.trim();
 
+  const range = selectedRange();
+  if (!range) {
+    setError('Pick a month to report on.');
+    return;
+  }
+
   const payload = {
     enterprise: $('enterprise').value.trim(),
-    start_date: $('start_date').value,
-    end_date: $('end_date').value || null,
+    start_date: range.start,
+    end_date: range.end,
     mode: $('mode').value,
     max_concurrency: parseInt($('max_concurrency').value, 10) || 2,
     reuse_existing: $('reuse_existing').checked,
     cache_enabled: $('cache_enabled').checked,
+    include_roster: $('include_roster').checked,
   };
   if (state.token) payload.token = state.token;
   const apiUrl = $('api_url').value.trim();
@@ -127,6 +160,8 @@ async function runJob(event) {
 
   $('run').disabled = true;
   $('results').hidden = true;
+  $('users').hidden = true;
+  state.users = null;
   $('progress-card').hidden = false;
   $('log').innerHTML = '';
   $('daygrid').hidden = true;
@@ -269,6 +304,82 @@ async function loadResult() {
   const data = await api(`/api/jobs/${state.jobId}/result?${params.toString()}`);
   state.result = data;
   renderResult(data);
+  loadUsers().catch((err) => console.warn('licence roster unavailable', err));
+}
+
+// ---------------------------------------------------------------- licence roster
+
+async function loadUsers() {
+  if (!state.jobId) return;
+  const data = await api(`/api/jobs/${state.jobId}/users`);
+  state.users = data;
+  renderUsers(data);
+}
+
+const USER_STATUS_LABELS = {
+  licensed_active: 'Licensed, active',
+  licensed_idle: 'Licensed, zero usage',
+  usage_unlicensed: 'Usage, no licence',
+};
+
+function renderUsers(data) {
+  const users = data.users || [];
+  const roster = data.roster;
+  $('users').hidden = !roster && !users.length;
+
+  $('user-warnings').innerHTML = (roster && roster.warnings ? roster.warnings : [])
+    .map((w) => `<div class="banner">${escapeHtml(w)}</div>`)
+    .join('');
+
+  const t = data.totals || {};
+  $('user-totals').innerHTML = [
+    tile(fmt(t.licensed), 'licences'),
+    tile(fmt(t.licensed_idle), 'zero-usage licences'),
+    tile(fmt(t.licensed_active), 'active licences'),
+    tile(fmt(t.usage_unlicensed), 'usage, no licence'),
+    tile(fmt(t.identities_resolved), 'identities resolved'),
+  ].join('');
+
+  const search = state.userSearch.toLowerCase();
+  const visible = users.filter((u) => {
+    if (state.userStatus && u.status !== state.userStatus) return false;
+    if (!search) return true;
+    return [u.display_name, u.login, u.report_login, u.saml_name_id, u.scim_external_id]
+      .concat(u.aliases || [])
+      .some((v) => String(v || '').toLowerCase().includes(search));
+  });
+
+  const head = [
+    'user', 'login', 'status', 'credits', 'licensed days', 'active days', 'organisations',
+    'plan', 'last activity',
+  ];
+  $('user-table').tHead.innerHTML =
+    `<tr>${head.map((h, i) => `<th class="${i >= 3 && i <= 5 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
+
+  $('user-table').tBodies[0].innerHTML = visible
+    .map((u) => {
+      const renamed = u.identity_resolved
+        ? ` <span class="pill" title="Reported as ${escapeHtml(u.report_login)}">renamed</span>`
+        : '';
+      return `<tr class="status-${escapeHtml(u.status)}">
+        <td>${escapeHtml(u.display_name || '')}${renamed}</td>
+        <td>${escapeHtml(u.login || '')}</td>
+        <td>${escapeHtml(USER_STATUS_LABELS[u.status] || u.status || '')}</td>
+        <td class="num">${fmt(u.credits)}</td>
+        <td class="num">${fmt(u.licensed_days)}</td>
+        <td class="num">${fmt(u.active_days)}</td>
+        <td>${escapeHtml((u.organizations || []).join(', '))}</td>
+        <td>${escapeHtml(u.plan_type || '')}</td>
+        <td>${escapeHtml((u.last_activity_at || '').slice(0, 10))}</td>
+      </tr>`;
+    })
+    .join('') || `<tr><td colspan="${head.length}">No users for this view.</td></tr>`;
+
+  $('roster-dump').textContent = JSON.stringify(roster, null, 2);
+
+  const base = `/api/jobs/${state.jobId}/download?view=users`;
+  $('dl-users-csv').href = `${base}&format=csv`;
+  $('dl-users-json').href = `${base}&format=json`;
 }
 
 function renderResult(data) {
@@ -451,7 +562,7 @@ $('job-form').addEventListener('submit', runJob);
 $('presets').addEventListener('click', (e) => {
   if (e.target.dataset.preset) applyPreset(e.target.dataset.preset);
 });
-['start_date', 'end_date', 'mode', 'max_concurrency'].forEach((id) =>
+['month', 'mode', 'max_concurrency'].forEach((id) =>
   $(id).addEventListener('change', updateHint)
 );
 
@@ -472,10 +583,20 @@ $('reset-view').onclick = () => {
   loadResult().catch((err) => setError(err.message));
 };
 
+$('user-status').onchange = (e) => {
+  state.userStatus = e.target.value;
+  if (state.users) renderUsers(state.users);
+};
+
+$('user-search').oninput = (e) => {
+  state.userSearch = e.target.value.trim();
+  if (state.users) renderUsers(state.users);
+};
+
 window.addEventListener('resize', () => {
   if (state.result) drawChart(state.result.days || []);
 });
 
-applyPreset('7');
+applyPreset('this');
 loadHealth();
 updateHint();
