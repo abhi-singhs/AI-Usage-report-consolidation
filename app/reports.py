@@ -37,10 +37,12 @@ class ExportResult:
     start_date: str | None = None
     end_date: str | None = None
     files: int = 0
+    report_type: str = REPORT_TYPE
 
     def meta(self) -> dict[str, Any]:
         return {
             "report_id": self.report_id,
+            "report_type": self.report_type,
             "reused": self.reused,
             "cached": self.cached,
             "rows": len(self.rows),
@@ -146,15 +148,23 @@ def parse_payloads(payloads: Iterable[bytes]) -> tuple[list[Row], list[str]]:
 # --------------------------------------------------------------------------
 
 
-def _cache_key(enterprise: str, start: str, end: str, api_url: str) -> str:
-    digest = hashlib.sha256(f"{api_url}|{enterprise}|{REPORT_TYPE}|{start}|{end}".encode()).hexdigest()
+def _cache_key(enterprise: str, start: str, end: str, api_url: str, report_type: str) -> str:
+    digest = hashlib.sha256(
+        f"{api_url}|{enterprise}|{report_type}|{start}|{end}".encode()
+    ).hexdigest()
     return digest[:32]
 
 
-def cache_read(enterprise: str, start: str, end: str, settings: Settings) -> ExportResult | None:
+def cache_read(
+    enterprise: str,
+    start: str,
+    end: str,
+    settings: Settings,
+    report_type: str = REPORT_TYPE,
+) -> ExportResult | None:
     if not settings.cache_enabled:
         return None
-    path = CACHE_DIR / f"{_cache_key(enterprise, start, end, settings.api_url)}.json"
+    path = CACHE_DIR / f"{_cache_key(enterprise, start, end, settings.api_url, report_type)}.json"
     if not path.exists():
         return None
     try:
@@ -169,20 +179,28 @@ def cache_read(enterprise: str, start: str, end: str, settings: Settings) -> Exp
         start_date=start,
         end_date=end,
         files=payload.get("files", 0),
+        report_type=report_type,
     )
 
 
-def cache_write(enterprise: str, start: str, end: str, settings: Settings, result: ExportResult) -> None:
+def cache_write(
+    enterprise: str,
+    start: str,
+    end: str,
+    settings: Settings,
+    result: ExportResult,
+    report_type: str = REPORT_TYPE,
+) -> None:
     if not settings.cache_enabled:
         return
     ensure_dirs()
-    path = CACHE_DIR / f"{_cache_key(enterprise, start, end, settings.api_url)}.json"
+    path = CACHE_DIR / f"{_cache_key(enterprise, start, end, settings.api_url, report_type)}.json"
     try:
         path.write_text(
             json.dumps(
                 {
                     "enterprise": enterprise,
-                    "report_type": REPORT_TYPE,
+                    "report_type": report_type,
                     "start_date": start,
                     "end_date": end,
                     "report_id": result.report_id,
@@ -218,7 +236,11 @@ async def list_exports(client: GitHubClient, enterprise: str) -> list[dict[str, 
 
 
 async def find_reusable_export(
-    client: GitHubClient, enterprise: str, start: str, end: str
+    client: GitHubClient,
+    enterprise: str,
+    start: str,
+    end: str,
+    report_type: str = REPORT_TYPE,
 ) -> dict[str, Any] | None:
     """Find an already-completed export covering exactly this type and range."""
     try:
@@ -228,7 +250,7 @@ async def find_reusable_export(
     matches = [
         item
         for item in exports
-        if item.get("report_type") == REPORT_TYPE
+        if item.get("report_type") == report_type
         and str(item.get("start_date")) == start
         and str(item.get("end_date")) == end
         and item.get("status") == "completed"
@@ -239,10 +261,16 @@ async def find_reusable_export(
 
 
 async def create_export(
-    client: GitHubClient, enterprise: str, start: str, end: str, *, send_email: bool = False
+    client: GitHubClient,
+    enterprise: str,
+    start: str,
+    end: str,
+    *,
+    send_email: bool = False,
+    report_type: str = REPORT_TYPE,
 ) -> dict[str, Any]:
     body = {
-        "report_type": REPORT_TYPE,
+        "report_type": report_type,
         "start_date": start,
         "end_date": end,
         "send_email": bool(send_email),
@@ -307,14 +335,18 @@ async def fetch_export(
     *,
     emit: EventFn | None = None,
     label: str = "",
+    report_type: str = REPORT_TYPE,
 ) -> ExportResult:
     """Get rows for one date range: cache -> reuse -> create -> poll -> download."""
 
     def notify(kind: str, **payload: Any) -> None:
         if emit:
-            emit(kind, {"label": label or f"{start}..{end}", **payload})
+            emit(
+                kind,
+                {"label": label or f"{start}..{end}", "report_type": report_type, **payload},
+            )
 
-    cached = cache_read(enterprise, start, end, settings)
+    cached = cache_read(enterprise, start, end, settings, report_type)
     if cached is not None:
         notify("cache_hit", rows=len(cached.rows))
         return cached
@@ -323,7 +355,7 @@ async def fetch_export(
     reused = False
 
     if settings.reuse_existing:
-        export = await find_reusable_export(client, enterprise, start, end)
+        export = await find_reusable_export(client, enterprise, start, end, report_type)
         if export:
             reused = True
             notify("reuse", report_id=export.get("id"))
@@ -331,7 +363,12 @@ async def fetch_export(
     if export is None:
         notify("create")
         export = await create_export(
-            client, enterprise, start, end, send_email=settings.send_email
+            client,
+            enterprise,
+            start,
+            end,
+            send_email=settings.send_email,
+            report_type=report_type,
         )
         notify("created", report_id=export.get("id"))
 
@@ -344,8 +381,14 @@ async def fetch_export(
     urls = [u for u in (export.get("download_urls") or []) if u]
     if not urls:
         notify("empty", report_id=report_id)
-        result = ExportResult(report_id=report_id, reused=reused, start_date=start, end_date=end)
-        cache_write(enterprise, start, end, settings, result)
+        result = ExportResult(
+            report_id=report_id,
+            reused=reused,
+            start_date=start,
+            end_date=end,
+            report_type=report_type,
+        )
+        cache_write(enterprise, start, end, settings, result, report_type)
         return result
 
     notify("download", files=len(urls))
@@ -361,8 +404,9 @@ async def fetch_export(
         start_date=start,
         end_date=end,
         files=len(urls),
+        report_type=report_type,
     )
-    cache_write(enterprise, start, end, settings, result)
+    cache_write(enterprise, start, end, settings, result, report_type)
     return result
 
 

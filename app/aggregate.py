@@ -433,3 +433,197 @@ def rows_to_csv(rows: Sequence[Row], headers: Sequence[str]) -> str:
     for row in rows:
         writer.writerow({k: row.get(k, "") for k in headers})
     return buffer.getvalue()
+
+
+# --------------------------------------------------------------------------
+# per-user view: licence roster LEFT JOIN usage
+# --------------------------------------------------------------------------
+
+
+USER_STATUS_LICENSED_ACTIVE = "licensed_active"
+USER_STATUS_LICENSED_IDLE = "licensed_idle"
+USER_STATUS_USAGE_UNLICENSED = "usage_unlicensed"
+
+
+def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
+    return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
+
+
+def user_report(
+    rows: Sequence[Row],
+    schema: Schema,
+    roster: Any | None = None,
+    *,
+    filters: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Every licensed user with their credit usage, including the ones who used none.
+
+    The usage report only emits rows for users who consumed credits, so a licence
+    roster is the left side of this join. Report usernames are resolved through the
+    identity ledger first, which is what reconnects a row whose username was rewritten
+    to an opaque SCIM identifier when the account was removed.
+    """
+    filtered = apply_filters(rows, filters)
+    ledger = getattr(roster, "ledger", None)
+    seats: Mapping[str, Any] = getattr(roster, "seats", {}) or {}
+
+    usage: dict[str, dict[str, Any]] = {}
+    logins_seen: dict[str, str] = {}
+
+    for row in filtered:
+        raw_login = row.get(schema.user_column) if schema.user_column else None
+        raw_login = "" if raw_login is None else str(raw_login).strip()
+        if not raw_login:
+            continue
+
+        identity = ledger.resolve(raw_login) if ledger is not None else None
+        key = identity.key if identity is not None else f"login:{raw_login.lower()}"
+        logins_seen.setdefault(key, raw_login)
+
+        bucket = usage.setdefault(key, _blank_user(schema.measures))
+        bucket["rows"] += 1
+        credits = to_number(row.get(schema.credit_column)) if schema.credit_column else None
+        bucket["credits"] += credits or 0.0
+        for measure in schema.measures:
+            value = to_number(row.get(measure))
+            if value is not None:
+                bucket["measures"][measure] += value
+        day = to_date(row.get(schema.date_column)) if schema.date_column else None
+        day_value = day.isoformat() if day else row.get("__date")
+        if day_value:
+            bucket["days"].add(str(day_value))
+
+    entries: list[dict[str, Any]] = []
+
+    def build(key: str, seat: Any | None) -> dict[str, Any]:
+        bucket = usage.get(key)
+        base: dict[str, Any] = (
+            seat.as_dict()
+            if seat is not None
+            else {
+                "login": logins_seen.get(key, key.split(":", 1)[-1]),
+                "user_id": None,
+                "display_name": logins_seen.get(key, key.split(":", 1)[-1]),
+                "identity_key": key,
+                "organizations": [],
+                "plan_type": None,
+                "seat_created_at": None,
+                "pending_cancellation_date": None,
+                "last_activity_at": None,
+                "last_activity_editor": None,
+                "licensed_days": 0,
+                "license_cost": 0.0,
+                "sources": [],
+            }
+        )
+
+        identity = ledger.resolve(key) if ledger is not None else None
+        if identity is None and ledger is not None:
+            identity = ledger.resolve(base.get("login"))
+        if identity is not None:
+            if identity.login:
+                base["login"] = identity.login
+            base["display_name"] = identity.display_name
+            base["aliases"] = [a for a in identity.aliases if a != identity.login]
+            base["saml_name_id"] = identity.saml_name_id
+            base["scim_external_id"] = identity.scim_external_id
+            base["emails"] = identity.emails
+            base["active"] = identity.active
+        else:
+            base.setdefault("aliases", [])
+            base.setdefault("saml_name_id", None)
+            base.setdefault("scim_external_id", None)
+            base.setdefault("emails", [])
+            base.setdefault("active", None)
+
+        report_login = logins_seen.get(key)
+        base["report_login"] = report_login
+        base["identity_resolved"] = bool(
+            report_login and report_login != base.get("login")
+        )
+
+        licensed = seat is not None
+        credits = round(bucket["credits"], 6) if bucket else 0.0
+        base.update(
+            {
+                "licensed": licensed,
+                "credits": credits,
+                "rows": bucket["rows"] if bucket else 0,
+                "active_days": len(bucket["days"]) if bucket else 0,
+                "measures": (
+                    {k: round(v, 6) for k, v in bucket["measures"].items()}
+                    if bucket
+                    else {m: 0.0 for m in schema.measures}
+                ),
+            }
+        )
+        if not licensed:
+            base["status"] = USER_STATUS_USAGE_UNLICENSED
+        elif bucket and credits:
+            base["status"] = USER_STATUS_LICENSED_ACTIVE
+        else:
+            base["status"] = USER_STATUS_LICENSED_IDLE
+        return base
+
+    for key, seat in seats.items():
+        entries.append(build(key, seat))
+    for key in usage:
+        if key not in seats:
+            entries.append(build(key, None))
+
+    entries.sort(key=lambda item: (-item["credits"], str(item.get("display_name") or "").lower()))
+
+    licensed_total = sum(1 for e in entries if e["licensed"])
+    idle = [e for e in entries if e["status"] == USER_STATUS_LICENSED_IDLE]
+    unlicensed = [e for e in entries if e["status"] == USER_STATUS_USAGE_UNLICENSED]
+
+    return {
+        "users": entries,
+        "roster": roster.summary() if roster is not None else None,
+        "totals": {
+            "users": len(entries),
+            "licensed": licensed_total,
+            "licensed_active": licensed_total - len(idle),
+            "licensed_idle": len(idle),
+            "usage_unlicensed": len(unlicensed),
+            "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
+            "credits": round(sum(e["credits"] for e in entries), 6),
+        },
+    }
+
+
+USER_CSV_COLUMNS = (
+    "display_name",
+    "login",
+    "user_id",
+    "status",
+    "licensed",
+    "credits",
+    "licensed_days",
+    "active_days",
+    "rows",
+    "organizations",
+    "plan_type",
+    "seat_created_at",
+    "pending_cancellation_date",
+    "last_activity_at",
+    "report_login",
+    "aliases",
+    "saml_name_id",
+    "scim_external_id",
+    "sources",
+)
+
+
+def users_to_csv(result: Mapping[str, Any]) -> str:
+    """The per-user roster join as CSV."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(USER_CSV_COLUMNS)
+    for user in result.get("users") or []:
+        cells = []
+        for column in USER_CSV_COLUMNS:
+            value = user.get(column)
+            cells.append("; ".join(str(v) for v in value) if isinstance(value, list) else value)
+        writer.writerow(cells)
+    return buffer.getvalue()

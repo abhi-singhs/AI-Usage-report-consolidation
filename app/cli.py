@@ -34,6 +34,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--group-by", "-g", default="", help="Comma-separated dimension columns")
     parser.add_argument("--filter", "-f", action="append", default=[], help="col=value (repeatable)")
     parser.add_argument("--format", choices=("table", "csv", "json"), default="table")
+    parser.add_argument(
+        "--users",
+        action="store_true",
+        help="Per-user view: every licence holder, including those with zero usage",
+    )
+    parser.add_argument(
+        "--status",
+        default="",
+        help="With --users, keep only these statuses "
+        "(licensed_active, licensed_idle, usage_unlicensed; comma-separated)",
+    )
+    parser.add_argument(
+        "--no-roster",
+        action="store_true",
+        help="Skip the licence roster (usage-only, the old behaviour)",
+    )
     parser.add_argument("--out", "-o", help="Write output to this file instead of stdout")
     parser.add_argument("--raw", action="store_true", help="Emit raw rows instead of the rollup")
     parser.add_argument("--token", help="GitHub token (defaults to GITHUB_TOKEN / .env)")
@@ -94,6 +110,48 @@ def render_table(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_users_table(result: dict[str, Any]) -> str:
+    header = ["user", "login", "status", "credits", "lic.days", "active days", "org"]
+    table = [header]
+    for user in result.get("users") or []:
+        table.append(
+            [
+                str(user.get("display_name") or ""),
+                str(user.get("login") or ""),
+                str(user.get("status") or ""),
+                f"{user.get('credits', 0):,.2f}",
+                str(user.get("licensed_days", 0)),
+                str(user.get("active_days", 0)),
+                ", ".join(user.get("organizations") or []),
+            ]
+        )
+
+    totals = result.get("totals") or {}
+    table.append(
+        [
+            f"TOTAL ({totals.get('users', 0)} users)",
+            "",
+            f"{totals.get('licensed_idle', 0)} idle",
+            f"{totals.get('credits', 0):,.2f}",
+            "",
+            "",
+            "",
+        ]
+    )
+
+    widths = [max(len(row[i]) for row in table) for i in range(len(header))]
+    lines = []
+    for index, row in enumerate(table):
+        cells = [
+            cell.ljust(widths[i]) if i in (0, 1, 2, 6) else cell.rjust(widths[i])
+            for i, cell in enumerate(row)
+        ]
+        lines.append("  ".join(cells).rstrip())
+        if index == 0 or index == len(table) - 2:
+            lines.append("  ".join("-" * w for w in widths))
+    return "\n".join(lines)
+
+
 async def run(args: argparse.Namespace) -> int:
     ensure_dirs()
     settings = Settings.from_env().merge(
@@ -144,6 +202,7 @@ async def run(args: argparse.Namespace) -> int:
             end_d,
             mode=args.mode,
             emit=emit,
+            include_roster=False if args.no_roster else None,
         )
     except Cancelled:
         print("cancelled", file=sys.stderr)
@@ -177,6 +236,23 @@ async def run(args: argparse.Namespace) -> int:
             if args.format == "json"
             else agg.rows_to_csv(rows, collected.headers)
         )
+    elif args.users:
+        users = agg.user_report(
+            collected.rows, collected.schema, collected.roster, filters=filters
+        )
+        wanted = {s.strip() for s in args.status.split(",") if s.strip()}
+        if wanted:
+            users["users"] = [u for u in users["users"] if u.get("status") in wanted]
+        users["enterprise"] = collected.enterprise
+        users["start_date"] = collected.start_date
+        users["end_date"] = collected.end_date
+        users["warnings"] = collected.warnings
+        if args.format == "json":
+            output = json.dumps(users, indent=2, default=str)
+        elif args.format == "csv":
+            output = agg.users_to_csv(users)
+        else:
+            output = render_users_table(users)
     elif args.format == "json":
         output = json.dumps(result, indent=2, default=str)
     elif args.format == "csv":

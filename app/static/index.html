@@ -56,6 +56,7 @@
       <div class="row checks">
         <label class="check"><input type="checkbox" id="reuse_existing" checked /> Reuse completed exports</label>
         <label class="check"><input type="checkbox" id="cache_enabled" checked /> Use local cache</label>
+        <label class="check"><input type="checkbox" id="include_roster" checked /> Include licence holders with no usage</label>
       </div>
 
       <details class="advanced">
@@ -133,6 +134,45 @@
 
     <details><summary>Detected schema &amp; exports</summary>
       <pre id="schema-dump"></pre>
+    </details>
+  </section>
+
+  <!-- ---------------- licence roster ---------------- -->
+  <section class="card" id="users" hidden>
+    <h2>Licence holders</h2>
+    <p class="hint">
+      Every user who held a Copilot licence in this window, including those who used no AI
+      credits. Usernames rewritten to a SCIM identifier are resolved back through the
+      identity ledger.
+    </p>
+    <div id="user-warnings"></div>
+    <div class="totals" id="user-totals"></div>
+
+    <div class="viewbar">
+      <label>Show
+        <select id="user-status">
+          <option value="">All users</option>
+          <option value="licensed_idle">Licensed, zero usage</option>
+          <option value="licensed_active">Licensed and active</option>
+          <option value="usage_unlicensed">Usage with no licence</option>
+        </select>
+      </label>
+      <label>Search
+        <input id="user-search" type="search" placeholder="name, login or SCIM ID" />
+      </label>
+    </div>
+
+    <div class="tablewrap">
+      <table id="user-table"><thead></thead><tbody></tbody></table>
+    </div>
+
+    <div class="downloads">
+      <a id="dl-users-csv" class="btn" download>Download licence roster CSV</a>
+      <a id="dl-users-json" class="btn ghost" download>Download licence roster JSON</a>
+    </div>
+
+    <details><summary>Roster sources</summary>
+      <pre id="roster-dump"></pre>
     </details>
   </section>
 </main>

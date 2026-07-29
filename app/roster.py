@@ -1,0 +1,579 @@
+"""Who actually held a Copilot licence, independent of whether they used it.
+
+Four sources, in decreasing order of authority for a *past* month:
+
+``detailed`` usage report
+    Carries a per-user Copilot licence line item, so it answers "who was billed for a
+    seat in this window" historically. This is the only source that is both per-user
+    and retrospective.
+``/enterprises/{ent}/copilot/billing/seats``
+    The live seat roster. Authoritative for *now*, and the source of the stable numeric
+    user ID, seat start date, plan and pending cancellation.
+``/enterprises/{ent}/consumed-licenses``
+    Enterprise licence consumption, including ``github_com_saml_name_id`` - the IdP
+    identity that survives a login change.
+``/scim/v2/enterprises/{ent}/Users``
+    EMU only. Maps the SCIM identifier that replaces a deprovisioned user's login back
+    to a real person.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Sequence
+
+from . import identity as ident
+from .aggregate import norm, to_date, to_number
+from .config import IDENTITY_DIR, LICENSE_REPORT_TYPE, Settings, today_utc
+from .github_client import GitHubClient, GitHubError
+from .reports import ReportError, fetch_export
+
+EventFn = Callable[[str, dict[str, Any]], None]
+
+PER_PAGE = 100
+MAX_PAGES = 200
+
+# GitHub caps the detailed usage report at 31 days.
+MAX_DETAILED_SPAN_DAYS = 31
+
+# A Copilot *licence* row, as opposed to metered AI credit consumption.
+_LICENCE_HINTS = ("seat", "licen", "subscription", "usermonth", "usermonths")
+_USAGE_HINTS = ("credit", "premiumrequest", "premiumrequests", "token", "request", "aicredit")
+
+
+def _text(row: Mapping[str, Any], *names: str) -> str:
+    """Read the first matching column from a report row, tolerating naming drift."""
+    lookup = {norm(k): v for k, v in row.items()}
+    for name in names:
+        value = lookup.get(norm(name))
+        if value not in (None, ""):
+            return str(value)
+    return ""
+
+
+def is_copilot_license_row(row: Mapping[str, Any]) -> bool:
+    """True when a ``detailed`` report row is a Copilot seat charge, not credit usage."""
+    product = norm(_text(row, "product"))
+    sku = norm(_text(row, "sku"))
+    unit = norm(_text(row, "unit_type", "unittype"))
+    blob = f"{product} {sku} {unit}"
+
+    if "copilot" not in blob:
+        return False
+    if any(hint in sku or hint in unit for hint in _USAGE_HINTS):
+        return False
+    return any(hint in blob for hint in _LICENCE_HINTS) or sku.startswith("copilot")
+
+
+@dataclass
+class SeatRecord:
+    """One person's licence position over the reporting window."""
+
+    login: str = ""
+    user_id: int | None = None
+    display_name: str = ""
+    identity_key: str = ""
+    organizations: list[str] = field(default_factory=list)
+    plan_type: str | None = None
+    seat_created_at: str | None = None
+    pending_cancellation_date: str | None = None
+    last_activity_at: str | None = None
+    last_activity_editor: str | None = None
+    licensed_days: int = 0
+    license_cost: float = 0.0
+    sources: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "login": self.login,
+            "user_id": self.user_id,
+            "display_name": self.display_name or self.login,
+            "identity_key": self.identity_key,
+            "organizations": list(self.organizations),
+            "plan_type": self.plan_type,
+            "seat_created_at": self.seat_created_at,
+            "pending_cancellation_date": self.pending_cancellation_date,
+            "last_activity_at": self.last_activity_at,
+            "last_activity_editor": self.last_activity_editor,
+            "licensed_days": self.licensed_days,
+            "license_cost": round(self.license_cost, 6),
+            "sources": list(self.sources),
+        }
+
+    def merge(self, other: "SeatRecord") -> None:
+        """Fold a duplicate record for the same person into this one."""
+        self.login = self.login or other.login
+        if self.user_id is None:
+            self.user_id = other.user_id
+        self.display_name = self.display_name or other.display_name
+        self.plan_type = self.plan_type or other.plan_type
+        self.seat_created_at = self.seat_created_at or other.seat_created_at
+        self.pending_cancellation_date = (
+            self.pending_cancellation_date or other.pending_cancellation_date
+        )
+        if other.last_activity_at and (
+            not self.last_activity_at or other.last_activity_at > self.last_activity_at
+        ):
+            self.last_activity_at = other.last_activity_at
+            self.last_activity_editor = other.last_activity_editor
+        self.licensed_days = max(self.licensed_days, other.licensed_days)
+        self.license_cost += other.license_cost
+        for org in other.organizations:
+            if org not in self.organizations:
+                self.organizations.append(org)
+        for source in other.sources:
+            if source not in self.sources:
+                self.sources.append(source)
+
+
+@dataclass
+class Roster:
+    """The licence roster for a window, plus the identity ledger backing it."""
+
+    seats: dict[str, SeatRecord] = field(default_factory=dict)
+    ledger: ident.Ledger = field(default_factory=ident.Ledger)
+    sources: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    enterprise: str = ""
+    start_date: str = ""
+    end_date: str = ""
+    snapshot_path: str | None = None
+
+    def record_for(self, identity: ident.Identity) -> SeatRecord:
+        record = self.seats.get(identity.key)
+        if record is None:
+            record = SeatRecord(identity_key=identity.key)
+            self.seats[identity.key] = record
+        record.login = identity.login or record.login
+        record.user_id = identity.user_id if identity.user_id is not None else record.user_id
+        record.display_name = identity.display_name
+        for org in identity.organizations:
+            if org not in record.organizations:
+                record.organizations.append(org)
+        return record
+
+    def reconcile(self) -> None:
+        """Re-key seats after the ledger has merged identities.
+
+        A person seen first in the licence export (no numeric ID) and again in the seat
+        roster (with one) starts out as two records under two different keys. Once the
+        ledger has joined them, both must collapse onto the identity's current key.
+        """
+        merged: dict[str, SeatRecord] = {}
+        for key, record in self.seats.items():
+            identity = self.ledger.resolve(key) or self.ledger.resolve(record.login)
+            target = identity.key if identity is not None else key
+            record.identity_key = target
+            if identity is not None:
+                record.login = identity.login or record.login
+                record.display_name = identity.display_name
+                if record.user_id is None:
+                    record.user_id = identity.user_id
+            existing = merged.get(target)
+            if existing is None:
+                merged[target] = record
+            else:
+                existing.merge(record)
+        self.seats = merged
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "enterprise": self.enterprise,
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "licensed_users": len(self.seats),
+            "identities": len(self.ledger),
+            "sources": list(self.sources),
+            "warnings": list(self.warnings),
+            "snapshot_path": self.snapshot_path,
+        }
+
+    def as_dict(self) -> dict[str, Any]:
+        """Full serialisation, so a persisted job can rebuild the per-user view."""
+        return {
+            **self.summary(),
+            "seats": {key: seat.as_dict() for key, seat in self.seats.items()},
+            "identities_detail": [i.as_dict() for i in self.ledger.all()],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "Roster":
+        seats = {
+            key: SeatRecord(
+                login=str(value.get("login") or ""),
+                user_id=value.get("user_id"),
+                display_name=str(value.get("display_name") or ""),
+                identity_key=str(value.get("identity_key") or key),
+                organizations=list(value.get("organizations") or []),
+                plan_type=value.get("plan_type"),
+                seat_created_at=value.get("seat_created_at"),
+                pending_cancellation_date=value.get("pending_cancellation_date"),
+                last_activity_at=value.get("last_activity_at"),
+                last_activity_editor=value.get("last_activity_editor"),
+                licensed_days=int(value.get("licensed_days") or 0),
+                license_cost=float(value.get("license_cost") or 0.0),
+                sources=list(value.get("sources") or []),
+            )
+            for key, value in (payload.get("seats") or {}).items()
+        }
+        ledger = ident.Ledger(
+            ident.Identity.from_dict(item) for item in payload.get("identities_detail") or []
+        )
+        return cls(
+            seats=seats,
+            ledger=ledger,
+            sources=list(payload.get("sources") or []),
+            warnings=list(payload.get("warnings") or []),
+            enterprise=str(payload.get("enterprise") or ""),
+            start_date=str(payload.get("start_date") or ""),
+            end_date=str(payload.get("end_date") or ""),
+            snapshot_path=payload.get("snapshot_path"),
+        )
+
+
+# --------------------------------------------------------------------------
+# API fetchers
+# --------------------------------------------------------------------------
+
+
+async def _paginate(
+    client: GitHubClient,
+    path: str,
+    extract: Callable[[Any], list[dict[str, Any]]],
+    *,
+    per_page: int = PER_PAGE,
+) -> list[dict[str, Any]]:
+    """Walk a page-numbered collection endpoint until it runs dry."""
+    items: list[dict[str, Any]] = []
+    for page in range(1, MAX_PAGES + 1):
+        data = await client.get_json(path, params={"per_page": per_page, "page": page})
+        batch = extract(data)
+        items.extend(batch)
+        if len(batch) < per_page:
+            break
+    return items
+
+
+async def fetch_copilot_seats(client: GitHubClient, enterprise: str) -> list[dict[str, Any]]:
+    """List every Copilot seat currently billed across the enterprise."""
+
+    def extract(data: Any) -> list[dict[str, Any]]:
+        if isinstance(data, Mapping):
+            seats = data.get("seats") or []
+        elif isinstance(data, list):
+            seats = data
+        else:
+            seats = []
+        return [seat for seat in seats if isinstance(seat, dict)]
+
+    return await _paginate(client, f"/enterprises/{enterprise}/copilot/billing/seats", extract)
+
+
+async def fetch_consumed_licenses(client: GitHubClient, enterprise: str) -> list[dict[str, Any]]:
+    """List enterprise licence consumption, which carries the SAML NameID."""
+
+    def extract(data: Any) -> list[dict[str, Any]]:
+        if isinstance(data, Mapping):
+            users = data.get("users") or []
+        elif isinstance(data, list):
+            users = data
+        else:
+            users = []
+        return [user for user in users if isinstance(user, dict)]
+
+    return await _paginate(client, f"/enterprises/{enterprise}/consumed-licenses", extract)
+
+
+async def fetch_scim_users(client: GitHubClient, enterprise: str) -> list[dict[str, Any]]:
+    """List EMU SCIM users. Returns ``[]`` when the enterprise is not EMU."""
+    resources: list[dict[str, Any]] = []
+    start_index = 1
+    for _ in range(MAX_PAGES):
+        data = await client.get_json(
+            f"/scim/v2/enterprises/{enterprise}/Users",
+            params={"startIndex": start_index, "count": PER_PAGE},
+        )
+        if not isinstance(data, Mapping):
+            break
+        batch = [item for item in (data.get("Resources") or []) if isinstance(item, dict)]
+        resources.extend(batch)
+        total = data.get("totalResults")
+        if len(batch) < PER_PAGE or (isinstance(total, int) and len(resources) >= total):
+            break
+        start_index += len(batch)
+    return resources
+
+
+# --------------------------------------------------------------------------
+# assembly
+# --------------------------------------------------------------------------
+
+
+def _apply_license_rows(roster: Roster, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Fold Copilot licence line items from a ``detailed`` export into the roster."""
+    matched = 0
+    per_user_days: dict[str, set[str]] = {}
+
+    for row in rows:
+        if not is_copilot_license_row(row):
+            continue
+        login = _text(row, "username", "user", "login")
+        if not login:
+            continue
+        matched += 1
+
+        observation = ident.from_usage_login(login)
+        if observation is None:
+            continue
+        org = _text(row, "organization", "org")
+        if org:
+            observation.organizations.append(org)
+        observation.sources = ["license_report"]
+        identity = roster.ledger.observe(observation)
+
+        record = roster.record_for(identity)
+        if "license_report" not in record.sources:
+            record.sources.append("license_report")
+
+        day = to_date(_text(row, "date", "usage_date", "day"))
+        if day is not None:
+            per_user_days.setdefault(identity.key, set()).add(day.isoformat())
+
+        cost = to_number(_text(row, "net_amount", "gross_amount", "quantity"))
+        if cost is not None:
+            record.license_cost += cost
+
+    for key, days in per_user_days.items():
+        record = roster.seats.get(key)
+        if record is not None:
+            record.licensed_days = max(record.licensed_days, len(days))
+
+    return matched
+
+
+def _apply_seats(roster: Roster, seats: Sequence[Mapping[str, Any]]) -> int:
+    """Fold the live Copilot seat roster into the roster."""
+    applied = 0
+    for seat in seats:
+        observation = ident.from_seat(seat)
+        if observation is None:
+            continue
+        identity = roster.ledger.observe(observation)
+        record = roster.record_for(identity)
+        applied += 1
+
+        if "copilot_seats" not in record.sources:
+            record.sources.append("copilot_seats")
+        record.plan_type = seat.get("plan_type") or record.plan_type
+        record.seat_created_at = seat.get("created_at") or record.seat_created_at
+        record.pending_cancellation_date = (
+            seat.get("pending_cancellation_date") or record.pending_cancellation_date
+        )
+        activity = seat.get("last_activity_at")
+        if activity and (not record.last_activity_at or str(activity) > record.last_activity_at):
+            record.last_activity_at = str(activity)
+            record.last_activity_editor = seat.get("last_activity_editor")
+    return applied
+
+
+def _span_days(start: str, end: str) -> int:
+    """Inclusive day count for a window, or 0 when the dates are unusable."""
+    start_d, end_d = to_date(start), to_date(end)
+    if start_d is None or end_d is None:
+        return 0
+    return (end_d - start_d).days + 1
+
+
+def _seat_licensed_days(record: SeatRecord, start: str, end: str) -> int:
+    """Days inside the window that a live seat covers, from its assignment date."""
+    start_d, end_d = to_date(start), to_date(end)
+    if start_d is None or end_d is None:
+        return 0
+    seat_start = to_date(record.seat_created_at) or start_d
+    seat_end = to_date(record.pending_cancellation_date) or end_d
+    first = max(start_d, seat_start)
+    last = min(end_d, seat_end)
+    return max(0, (last - first).days + 1)
+
+
+def _write_snapshot(
+    enterprise: str, seats: Sequence[Mapping[str, Any]], directory=None
+) -> str | None:
+    """Persist today's raw seat roster so past months stay reconstructable."""
+    if not seats:
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", enterprise or "default")
+    target = (directory or IDENTITY_DIR) / f"seats-{safe}-{today_utc().isoformat()}.json"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(
+                {
+                    "enterprise": enterprise,
+                    "captured_at": ident.now_iso(),
+                    "total_seats": len(seats),
+                    "seats": list(seats),
+                },
+                default=str,
+            )
+        )
+    except OSError:
+        return None
+    return str(target)
+
+
+async def build_roster(
+    client: GitHubClient,
+    enterprise: str,
+    start: str,
+    end: str,
+    settings: Settings,
+    *,
+    emit: EventFn | None = None,
+) -> Roster:
+    """Assemble the licence roster for a window from every source we can reach."""
+
+    def notify(kind: str, **payload: Any) -> None:
+        if emit:
+            emit(kind, payload)
+
+    roster = Roster(enterprise=enterprise, start_date=start, end_date=end)
+    if settings.ledger_enabled:
+        roster.ledger = ident.Ledger.load(enterprise)
+
+    # 1. Historical entitlement: Copilot licence rows in the detailed usage report.
+    if settings.license_report:
+        span = _span_days(start, end)
+        if span > MAX_DETAILED_SPAN_DAYS:
+            roster.warnings.append(
+                f"The detailed licence export is limited to {MAX_DETAILED_SPAN_DAYS} days and "
+                f"this range is {span}; falling back to the live seat roster for entitlement. "
+                "Run one calendar month at a time for an exact historical roster."
+            )
+            notify("roster_source", source="license_report", ok=False, error="range too long")
+        else:
+            notify("phase", phase="roster", message="Requesting the detailed licence export")
+            try:
+                export = await fetch_export(
+                    client,
+                    enterprise,
+                    start,
+                    end,
+                    settings,
+                    emit=emit,
+                    label=f"licences {start}..{end}",
+                    report_type=LICENSE_REPORT_TYPE,
+                )
+            except (ReportError, GitHubError) as exc:
+                roster.warnings.append(f"Licence export unavailable ({exc}).")
+                notify("roster_source", source="license_report", ok=False, error=str(exc))
+            else:
+                matched = _apply_license_rows(roster, export.rows)
+                roster.sources.append("license_report")
+                notify(
+                    "roster_source",
+                    source="license_report",
+                    ok=True,
+                    rows=len(export.rows),
+                    licences=matched,
+                )
+                if export.rows and not matched:
+                    roster.warnings.append(
+                        "The detailed export returned rows but none looked like a Copilot "
+                        "licence charge; falling back to the live seat roster for entitlement."
+                    )
+
+    # 2. Live seats: stable user IDs, plan, seat start, pending cancellation.
+    seats: list[dict[str, Any]] = []
+    if settings.seat_roster:
+        notify("phase", phase="roster", message="Listing Copilot seats")
+        try:
+            seats = await fetch_copilot_seats(client, enterprise)
+        except GitHubError as exc:
+            roster.warnings.append(f"Copilot seat roster unavailable ({exc}).")
+            notify("roster_source", source="copilot_seats", ok=False, error=str(exc))
+        else:
+            applied = _apply_seats(roster, seats)
+            roster.sources.append("copilot_seats")
+            roster.snapshot_path = _write_snapshot(enterprise, seats)
+            notify("roster_source", source="copilot_seats", ok=True, seats=applied)
+
+    # 3. Identity enrichment: SAML NameID survives a login change.
+    if settings.consumed_licenses:
+        notify("phase", phase="roster", message="Reading consumed licences")
+        try:
+            users = await fetch_consumed_licenses(client, enterprise)
+        except GitHubError as exc:
+            notify("roster_source", source="consumed_licenses", ok=False, error=str(exc))
+        else:
+            for user in users:
+                observation = ident.from_consumed_license(user)
+                if observation is not None:
+                    roster.ledger.observe(observation)
+            roster.sources.append("consumed_licenses")
+            notify("roster_source", source="consumed_licenses", ok=True, users=len(users))
+
+    # 4. EMU only: map the SCIM identifier that replaces a removed user's login.
+    if settings.scim_lookup:
+        notify("phase", phase="roster", message="Reading SCIM identities")
+        try:
+            scim_users = await fetch_scim_users(client, enterprise)
+        except GitHubError as exc:
+            notify("roster_source", source="scim", ok=False, error=str(exc))
+        else:
+            for user in scim_users:
+                observation = ident.from_scim_user(user)
+                if observation is not None:
+                    roster.ledger.observe(observation)
+            if scim_users:
+                roster.sources.append("scim")
+            notify("roster_source", source="scim", ok=True, users=len(scim_users))
+
+    # Collapse records that the ledger has since joined onto one person.
+    roster.reconcile()
+
+    # Two records claiming the same handle is the visible symptom of an ambiguity the
+    # ledger deliberately refuses to guess at: either an identity was re-issued (one
+    # person, two records) or the handle was released and reused (two people who
+    # correctly stay apart). Surfacing it beats silently picking one and being wrong.
+    duplicates: dict[str, list[str]] = {}
+    for record in roster.ledger.all():
+        if record.login:
+            duplicates.setdefault(record.login.strip().lower(), []).append(
+                record.display_name
+            )
+    shared = {login: names for login, names in duplicates.items() if len(names) > 1}
+    if shared:
+        listing = "; ".join(
+            f"{login} ({', '.join(sorted(names))})" for login, names in sorted(shared.items())
+        )
+        roster.warnings.append(
+            f"{len(shared)} handle(s) are claimed by more than one identity: {listing}. "
+            "That is either a re-issued SAML NameID or SCIM identity for one person, or "
+            "a handle that was released and reassigned. They are kept apart so nobody's "
+            "usage is misattributed - check them before reclaiming licences."
+        )
+
+    # Fill in licensed days for anyone the licence export did not cover.
+    for record in roster.seats.values():
+        record.display_name = record.display_name or record.login
+        if not record.licensed_days:
+            record.licensed_days = _seat_licensed_days(record, start, end)
+
+    if settings.ledger_enabled:
+        roster.ledger.save(enterprise)
+
+    return roster
+
+
+__all__ = [
+    "Roster",
+    "SeatRecord",
+    "build_roster",
+    "fetch_consumed_licenses",
+    "fetch_copilot_seats",
+    "fetch_scim_users",
+    "is_copilot_license_row",
+]

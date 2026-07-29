@@ -45,6 +45,7 @@ def merged_settings(payload: dict[str, Any] | None = None) -> Settings:
         reuse_existing=payload.get("reuse_existing"),
         cache_enabled=payload.get("cache_enabled"),
         send_email=payload.get("send_email"),
+        include_roster=payload.get("include_roster"),
     )
 
 
@@ -59,6 +60,10 @@ class JobRequest(BaseModel):
     reuse_existing: bool | None = None
     cache_enabled: bool | None = None
     send_email: bool | None = None
+    include_roster: bool | None = Field(
+        default=None,
+        description="Also build the Copilot licence roster so idle licence holders appear",
+    )
 
 
 @app.exception_handler(ConfigError)
@@ -90,6 +95,7 @@ async def health() -> dict[str, Any]:
             "max_concurrency": settings.max_concurrency,
             "reuse_existing": settings.reuse_existing,
             "cache_enabled": settings.cache_enabled,
+            "include_roster": settings.include_roster,
             "poll_timeout": settings.poll_timeout,
         },
     }
@@ -218,6 +224,26 @@ async def result(
     return jobstore.result_for(job, group_by=groups, filters=_parse_filters(request))
 
 
+@app.get("/api/jobs/{job_id}/users")
+async def users(
+    job_id: str,
+    request: Request,
+    status: str | None = Query(
+        default=None,
+        description="Filter by licence status: licensed_active, licensed_idle, usage_unlicensed",
+    ),
+) -> dict[str, Any]:
+    """The full licence roster joined onto usage, including zero-usage seat holders."""
+    job = _job_or_404(job_id)
+    if job.result is None:
+        raise HTTPException(status_code=409, detail=f"Job is {job.status}; no result yet")
+    payload = jobstore.users_for(job, filters=_parse_filters(request))
+    if status:
+        wanted = {s.strip() for s in status.split(",") if s.strip()}
+        payload["users"] = [u for u in payload["users"] if u.get("status") in wanted]
+    return payload
+
+
 @app.get("/api/jobs/{job_id}/download")
 async def download(
     job_id: str,
@@ -225,6 +251,7 @@ async def download(
     fmt: str = Query(default="csv", alias="format"),
     group_by: str | None = None,
     raw: bool = False,
+    view: str = Query(default="days", description="days | users"),
 ):
     job = _job_or_404(job_id)
     if job.result is None:
@@ -233,6 +260,15 @@ async def download(
     groups = [g.strip() for g in (group_by or "").split(",") if g.strip()]
     filters = _parse_filters(request)
     stem = f"ai-credits-{job.params.get('enterprise')}-{job.params.get('start_date')}_{job.params.get('end_date')}"
+
+    if view == "users":
+        payload = jobstore.users_for(job, filters=filters)
+        if fmt == "json":
+            return JSONResponse(
+                content=payload,
+                headers={"Content-Disposition": f'attachment; filename="{stem}-users.json"'},
+            )
+        return _csv_response(agg.users_to_csv(payload), f"{stem}-users.csv")
 
     if raw:
         rows = agg.apply_filters(job.result.rows, filters)

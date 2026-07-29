@@ -7,8 +7,11 @@ const state = {
   jobId: null,
   source: null,
   result: null,
+  users: null,
   filters: {},
   groupBy: [],
+  userStatus: '',
+  userSearch: '',
   token: '',
   timer: null,
 };
@@ -47,6 +50,9 @@ async function loadHealth() {
       $('max_concurrency').value = h.defaults.max_concurrency;
       $('reuse_existing').checked = h.defaults.reuse_existing;
       $('cache_enabled').checked = h.defaults.cache_enabled;
+      if (h.defaults.include_roster !== undefined) {
+        $('include_roster').checked = h.defaults.include_roster;
+      }
     }
     $('end_date').max = h.today;
     $('start_date').max = h.today;
@@ -120,6 +126,7 @@ async function runJob(event) {
     max_concurrency: parseInt($('max_concurrency').value, 10) || 2,
     reuse_existing: $('reuse_existing').checked,
     cache_enabled: $('cache_enabled').checked,
+    include_roster: $('include_roster').checked,
   };
   if (state.token) payload.token = state.token;
   const apiUrl = $('api_url').value.trim();
@@ -127,6 +134,8 @@ async function runJob(event) {
 
   $('run').disabled = true;
   $('results').hidden = true;
+  $('users').hidden = true;
+  state.users = null;
   $('progress-card').hidden = false;
   $('log').innerHTML = '';
   $('daygrid').hidden = true;
@@ -269,6 +278,82 @@ async function loadResult() {
   const data = await api(`/api/jobs/${state.jobId}/result?${params.toString()}`);
   state.result = data;
   renderResult(data);
+  loadUsers().catch((err) => console.warn('licence roster unavailable', err));
+}
+
+// ---------------------------------------------------------------- licence roster
+
+async function loadUsers() {
+  if (!state.jobId) return;
+  const data = await api(`/api/jobs/${state.jobId}/users`);
+  state.users = data;
+  renderUsers(data);
+}
+
+const USER_STATUS_LABELS = {
+  licensed_active: 'Licensed, active',
+  licensed_idle: 'Licensed, zero usage',
+  usage_unlicensed: 'Usage, no licence',
+};
+
+function renderUsers(data) {
+  const users = data.users || [];
+  const roster = data.roster;
+  $('users').hidden = !roster && !users.length;
+
+  $('user-warnings').innerHTML = (roster && roster.warnings ? roster.warnings : [])
+    .map((w) => `<div class="banner">${escapeHtml(w)}</div>`)
+    .join('');
+
+  const t = data.totals || {};
+  $('user-totals').innerHTML = [
+    tile(fmt(t.licensed), 'licences'),
+    tile(fmt(t.licensed_idle), 'zero-usage licences'),
+    tile(fmt(t.licensed_active), 'active licences'),
+    tile(fmt(t.usage_unlicensed), 'usage, no licence'),
+    tile(fmt(t.identities_resolved), 'identities resolved'),
+  ].join('');
+
+  const search = state.userSearch.toLowerCase();
+  const visible = users.filter((u) => {
+    if (state.userStatus && u.status !== state.userStatus) return false;
+    if (!search) return true;
+    return [u.display_name, u.login, u.report_login, u.saml_name_id, u.scim_external_id]
+      .concat(u.aliases || [])
+      .some((v) => String(v || '').toLowerCase().includes(search));
+  });
+
+  const head = [
+    'user', 'login', 'status', 'credits', 'licensed days', 'active days', 'organisations',
+    'plan', 'last activity',
+  ];
+  $('user-table').tHead.innerHTML =
+    `<tr>${head.map((h, i) => `<th class="${i >= 3 && i <= 5 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
+
+  $('user-table').tBodies[0].innerHTML = visible
+    .map((u) => {
+      const renamed = u.identity_resolved
+        ? ` <span class="pill" title="Reported as ${escapeHtml(u.report_login)}">renamed</span>`
+        : '';
+      return `<tr class="status-${escapeHtml(u.status)}">
+        <td>${escapeHtml(u.display_name || '')}${renamed}</td>
+        <td>${escapeHtml(u.login || '')}</td>
+        <td>${escapeHtml(USER_STATUS_LABELS[u.status] || u.status || '')}</td>
+        <td class="num">${fmt(u.credits)}</td>
+        <td class="num">${fmt(u.licensed_days)}</td>
+        <td class="num">${fmt(u.active_days)}</td>
+        <td>${escapeHtml((u.organizations || []).join(', '))}</td>
+        <td>${escapeHtml(u.plan_type || '')}</td>
+        <td>${escapeHtml((u.last_activity_at || '').slice(0, 10))}</td>
+      </tr>`;
+    })
+    .join('') || `<tr><td colspan="${head.length}">No users for this view.</td></tr>`;
+
+  $('roster-dump').textContent = JSON.stringify(roster, null, 2);
+
+  const base = `/api/jobs/${state.jobId}/download?view=users`;
+  $('dl-users-csv').href = `${base}&format=csv`;
+  $('dl-users-json').href = `${base}&format=json`;
 }
 
 function renderResult(data) {
@@ -470,6 +555,16 @@ $('reset-view').onclick = () => {
   Array.from($('group_by').options).forEach((o) => { o.selected = false; });
   document.querySelectorAll('#filter-fields input[data-filter]').forEach((i) => { i.value = ''; });
   loadResult().catch((err) => setError(err.message));
+};
+
+$('user-status').onchange = (e) => {
+  state.userStatus = e.target.value;
+  if (state.users) renderUsers(state.users);
+};
+
+$('user-search').oninput = (e) => {
+  state.userSearch = e.target.value.trim();
+  if (state.users) renderUsers(state.users);
 };
 
 window.addEventListener('resize', () => {

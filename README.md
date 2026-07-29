@@ -3,6 +3,10 @@
 Pull **AI credit** usage for a GitHub Enterprise Cloud enterprise over any date range and get a
 detailed **per-day** breakdown — in a browser UI with live progress, or from the command line.
 
+Alongside usage it builds a **licence roster**, so every user who held a Copilot licence in the
+window is listed — including the ones who consumed nothing, and the ones whose login was rewritten
+to a SCIM identifier when their account was removed. See [Licence holders](#licence-holders).
+
 Built on the [usage report export API](https://docs.github.com/en/enterprise-cloud@latest/rest/billing/usage-reports?apiVersion=2026-03-10)
 (`report_type: ai_credit`), which is asynchronous: create an export, poll until it's ready,
 download the artifact, parse it. This tool handles that whole dance, including rate limits.
@@ -11,7 +15,12 @@ download the artifact, parse it. This tool handles that whole dance, including r
 ┌── UI / CLI ──┐   ┌──────── engine ────────┐   ┌──── GitHub ────┐
 │ filters      │──▶│ create → poll → download│──▶│ usage reports │
 │ live progress│◀──│ parse → detect → rollup │◀──│ signed blobs  │
-└──────────────┘   └────────────────────────┘   └───────────────┘
+└──────────────┘   └───────────┬────────────┘   └───────────────┘
+                               │ roster ⟕ usage
+                   ┌───────────┴────────────┐   ┌──── GitHub ────┐
+                   │ licences + identities  │◀──│ seats, licences│
+                   └────────────────────────┘   │ SCIM, SAML     │
+                                                └───────────────┘
 ```
 
 ---
@@ -66,6 +75,15 @@ The token must belong to an **enterprise owner or billing manager**.
 | Classic PAT | `manage_billing:enterprise` scope |
 | Fine-grained PAT | Enterprise permission → *Enterprise billing* (read) |
 
+The licence roster reads a few more endpoints. Without these scopes the run still works — usage
+is unaffected and the missing source is reported as a warning.
+
+| For | Classic PAT | Fine-grained PAT |
+| --- | --- | --- |
+| Copilot seats | `manage_billing:copilot` or `read:enterprise` | Enterprise → *Copilot Business* (read) |
+| Consumed licences | `read:enterprise` | Enterprise → *Enterprise organization installations* / admin read |
+| EMU SCIM users | `scim:enterprise` | Enterprise → *SCIM provisioning* (read) |
+
 Supply it via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced → Token
 override** in the UI. The override is held in memory for the request only — it is never written to
 disk and never appears in the log.
@@ -98,6 +116,61 @@ and a running activity log. **Cancel** stops a run mid-flight.
 dimension found in the report (organization, repository, user, model, product, cost center, …),
 per-column filters, and CSV/JSON downloads of either the rollup or the raw rows.
 
+**Licence holders** — the full roster joined onto usage, with a status filter (*licensed, zero
+usage* / *licensed and active* / *usage with no licence*), a search box that also matches SCIM IDs
+and former logins, and its own CSV/JSON download.
+
+## Licence holders
+
+The `ai_credit` report is a **usage** report: it only emits rows for users who actually consumed
+credits. A user who held a licence all month and never opened Copilot is simply absent, so the
+report can never answer "who is paying for a seat they don't use". Separately, when an
+[EMU](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/understanding-iam-for-enterprises/about-enterprise-managed-users)
+account is deprovisioned, its login is replaced by an opaque SCIM identifier, which orphans that
+user's rows in every report generated afterwards.
+
+This tool solves both by collecting an entitlement side and joining it to usage.
+
+| Source | What it gives | Why |
+| --- | --- | --- |
+| `detailed` usage report export | Per-user Copilot **licence** line items, per day | The only source that is both per-user and *retrospective*, so it answers "who held a seat last month" |
+| `GET /enterprises/{ent}/copilot/billing/seats` | Live seats: stable numeric user ID, org, plan, seat start, pending cancellation, last activity | Authoritative for *now*, and the anchor for stable identity |
+| `GET /enterprises/{ent}/consumed-licenses` | `github_com_saml_name_id`, name, verified emails | The IdP identity survives a login change |
+| `GET /scim/v2/enterprises/{ent}/Users` | SCIM `id`, `externalId`, `userName` | EMU only: maps the SCIM ID that replaced a removed user's login back to a person |
+
+Every observation is folded into an **identity ledger** in `out/identity/`, keyed by the numeric
+GitHub user ID (which never changes) and indexed by every login, SAML NameID, SCIM ID and email
+ever seen for that person. A report row whose username is now `7f3c9d2a-…` is resolved back
+through the ledger and shown under the real name, flagged `renamed`.
+
+Two records are treated as the same person when they **agree** on any strong identifier — a
+numeric user ID, a SAML NameID or a SCIM ID — even if everything else about them has since been
+re-issued. A login never gets a vote, because the ledger holds history: a departed user's record
+keeps its handle forever, so a recycled handle is indistinguishable from a re-issued identity.
+Where the evidence is genuinely ambiguous the ledger keeps the records apart and the roster warns
+you, rather than guessing. That direction is deliberate — a duplicate row is visible and
+recoverable, whereas merging two people silently erases one and bills their credits to the other.
+
+Each user then gets a status:
+
+| Status | Meaning |
+| --- | --- |
+| `licensed_active` | Held a licence and consumed credits |
+| `licensed_idle` | **Held a licence and consumed nothing** — the users missing from the raw report |
+| `usage_unlicensed` | Consumed credits with no licence row: removed mid-cycle, or the licence source was unavailable |
+
+A raw seat snapshot is written to `out/identity/seats-<enterprise>-<date>.json` on every run.
+The seats API is a point-in-time view, so these snapshots are what let you reconstruct a roster
+for a month you did not have the tool running. If you need to backfill further, the enterprise
+audit log carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
+`copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled` — walk them backwards
+from today's roster. Audit log retention is limited, so start snapshotting now.
+
+The roster costs one extra export plus a few paginated reads. Turn it off with
+`INCLUDE_ROSTER=false`, the **Include licence holders with no usage** checkbox, or `--no-roster`.
+Individual sources degrade independently: if the token cannot read seats, the licence export alone
+still produces a roster, and a warning says which source was missing.
+
 ## The CLI
 
 Same setup as above, then call the venv's Python directly — no activation needed.
@@ -118,6 +191,13 @@ Same setup as above, then call the venv's Python directly — no activation need
 
 # raw report rows, unaggregated
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --raw --format csv --out out/raw.csv
+
+# every licence holder for July, including the ones who used nothing
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 --users
+
+# just the wasted licences, as CSV for reclaim
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
+  --users --status licensed_idle --format csv --out out/idle-licences.csv
 ```
 
 The same commands on Windows — everything after the interpreter is identical; only line
@@ -136,6 +216,9 @@ continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
 | `-g, --group-by` | Comma-separated dimension columns |
 | `-f, --filter` | `column=value`, repeatable, case-insensitive substring match |
 | `--format` | `table` (default), `csv`, `json` |
+| `--users` | Per-user licence roster instead of the per-day rollup |
+| `--status` | With `--users`: keep only `licensed_active`, `licensed_idle`, `usage_unlicensed` (comma-separated) |
+| `--no-roster` | Skip the licence roster entirely (usage-only, one export) |
 | `-o, --out` | Write to a file instead of stdout |
 | `--raw` | Emit the raw report rows instead of the rollup |
 | `--no-reuse` / `--no-cache` | Always create a fresh export / ignore the local cache |
@@ -196,6 +279,12 @@ All optional except the token; see `.env.example`.
 | `HTTP_TIMEOUT` | `60` | Per-request timeout (seconds) |
 | `REUSE_EXISTING` | `true` | Reuse matching completed exports |
 | `CACHE_ENABLED` | `true` | Cache downloaded rows in `out/cache/` |
+| `INCLUDE_ROSTER` | `true` | Build the licence roster so idle licence holders appear |
+| `LICENSE_REPORT` | `true` | Request the `detailed` export and read its Copilot licence rows |
+| `SEAT_ROSTER` | `true` | Read the live Copilot seat roster |
+| `CONSUMED_LICENSES` | `true` | Read consumed licences for the SAML NameID |
+| `SCIM_LOOKUP` | `true` | Read EMU SCIM users to resolve SCIM IDs (no-op on non-EMU) |
+| `LEDGER_ENABLED` | `true` | Persist the identity ledger in `out/identity/` |
 
 ## HTTP API
 
@@ -211,7 +300,8 @@ The UI is a thin client over these endpoints, so you can script against them too
 | `GET` | `/api/jobs/{id}/events` | Server-sent progress events |
 | `POST` | `/api/jobs/{id}/cancel` | Cancel a running job |
 | `GET` | `/api/jobs/{id}/result` | Aggregated result (`group_by`, `filter_<column>`) |
-| `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true` for unaggregated rows |
+| `GET` | `/api/jobs/{id}/users` | Licence roster joined onto usage (`status=licensed_idle,…`) |
+| `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true` for unaggregated rows, `view=users` for the roster |
 
 ```bash
 curl -s -X POST localhost:8000/api/jobs -H 'Content-Type: application/json' \

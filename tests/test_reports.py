@@ -27,6 +27,7 @@ BASE = Settings(
     cache_enabled=False,
     reuse_existing=False,
     max_retries=3,
+    include_roster=False,
 )
 
 

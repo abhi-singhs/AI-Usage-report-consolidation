@@ -24,6 +24,14 @@ class FakeGitHub:
     fail_ranges: set[str] = field(default_factory=set)
     remaining: int = 5000
 
+    # roster sources
+    seats: list[dict[str, Any]] = field(default_factory=list)
+    consumed_licenses: list[dict[str, Any]] = field(default_factory=list)
+    scim_users: list[dict[str, Any]] = field(default_factory=list)
+    license_rows_for: Callable[[str, str], list[dict[str, Any]]] | None = None
+    seats_status: int = 200
+    scim_status: int = 200
+
     exports: dict[str, dict[str, Any]] = field(default_factory=dict)
     polls: dict[str, int] = field(default_factory=dict)
     calls: list[tuple[str, str]] = field(default_factory=list)
@@ -68,8 +76,59 @@ class FakeGitHub:
             self.downloads += 1
             report_id = path.split("/")[-1]
             export = self.exports[report_id]
-            rows = self.rows_for(export["start_date"], export["end_date"])
+            if export.get("report_type") == "detailed":
+                source = self.license_rows_for or (lambda _s, _e: [])
+                rows = source(export["start_date"], export["end_date"])
+            else:
+                rows = self.rows_for(export["start_date"], export["end_date"])
             return httpx.Response(200, content=self._serialise(rows))
+
+        if path.endswith("/copilot/billing/seats") and request.method == "GET":
+            if self.seats_status != 200:
+                return httpx.Response(
+                    self.seats_status, headers=self._headers(), json={"message": "Forbidden"}
+                )
+            page = int(request.url.params.get("page", 1))
+            per_page = int(request.url.params.get("per_page", 100))
+            window = self.seats[(page - 1) * per_page : page * per_page]
+            return httpx.Response(
+                200,
+                headers=self._headers(),
+                json={"total_seats": len(self.seats), "seats": window},
+            )
+
+        if path.endswith("/consumed-licenses") and request.method == "GET":
+            page = int(request.url.params.get("page", 1))
+            per_page = int(request.url.params.get("per_page", 100))
+            window = self.consumed_licenses[(page - 1) * per_page : page * per_page]
+            return httpx.Response(
+                200,
+                headers=self._headers(),
+                json={
+                    "total_seats_consumed": len(self.consumed_licenses),
+                    "total_seats_purchased": len(self.consumed_licenses),
+                    "users": window,
+                },
+            )
+
+        if path.endswith("/scim/v2/enterprises") or "/scim/v2/enterprises/" in path:
+            if self.scim_status != 200:
+                return httpx.Response(
+                    self.scim_status, headers=self._headers(), json={"message": "Not Found"}
+                )
+            start_index = int(request.url.params.get("startIndex", 1))
+            count = int(request.url.params.get("count", 100))
+            window = self.scim_users[start_index - 1 : start_index - 1 + count]
+            return httpx.Response(
+                200,
+                headers=self._headers(),
+                json={
+                    "totalResults": len(self.scim_users),
+                    "startIndex": start_index,
+                    "itemsPerPage": len(window),
+                    "Resources": window,
+                },
+            )
 
         if self._limit_hits < self.rate_limit_hits and request.method == "POST":
             self._limit_hits += 1
