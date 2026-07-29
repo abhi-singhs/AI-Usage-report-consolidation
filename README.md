@@ -1,5 +1,10 @@
 # AI Credit Usage — per-day reports
 
+> [!IMPORTANT]
+> **This is not an official GitHub solution.** It is a community project that is not built,
+> supported, endorsed, or maintained by GitHub. It is provided as-is, without warranty of any
+> kind. Use it at your own risk, and review the code before running it against your enterprise.
+
 Pull **AI credit** usage for a GitHub Enterprise Cloud enterprise over any date range and get a
 detailed **per-day** breakdown — in a browser UI with live progress, or from the command line.
 
@@ -377,3 +382,9 @@ no token needed.
 | `[WinError 10013]` / port already in use | Something else holds port 8000. Add `--port 8123`. |
 | Browser can't reach the UI from another device | Add `--host 0.0.0.0` and approve the Windows Defender firewall prompt. |
 | CSV opens as gibberish in Excel | You redirected with `>` in PowerShell 5.1, which writes UTF‑16. Use `--out file.csv` instead. |
+
+---
+
+## Licence
+
+Released under the [MIT License](LICENSE). This project is not affiliated with GitHub.
