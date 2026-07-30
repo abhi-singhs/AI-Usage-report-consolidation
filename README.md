@@ -24,7 +24,7 @@ download the artifact, parse it. This tool handles that whole dance, including r
                                │ roster ⟕ usage
                    ┌───────────┴────────────┐   ┌──── GitHub ────┐
                    │ licences + identities  │◀──│ seats, licences│
-                   └────────────────────────┘   │ SCIM, SAML     │
+                   └────────────────────────┘   │ audit log      │
                                                 └───────────────┘
 ```
 
@@ -90,7 +90,11 @@ is unaffected and the missing source is reported as a warning.
 | --- | --- | --- |
 | Copilot seats | `manage_billing:copilot` or `read:enterprise` | Enterprise → *Copilot Business* (read) |
 | Consumed licences | `read:enterprise` | Enterprise → *Enterprise organization installations* / admin read |
-| EMU SCIM users | `scim:enterprise` | Enterprise → *SCIM provisioning* (read) |
+| Audit log (login history) | `read:audit_log` | Enterprise → *Audit log* (read) |
+
+Note the audit-log scope is **not** implied by `manage_billing:enterprise`. A token that reads
+usage fine may still 403 here; the roster degrades to a warning and drops only login-history
+resolution.
 
 Supply it via `GITHUB_TOKEN` in `.env` (or the environment), or paste it into **Advanced → Token
 override** in the UI. The override is held in memory for the request only — it is never written to
@@ -146,12 +150,28 @@ This tool solves both by collecting an entitlement side and joining it to usage.
 | `detailed` usage report export | Per-user Copilot **licence** line items, per day | The only source that is both per-user and *retrospective*, so it answers "who held a seat last month" |
 | `GET /enterprises/{ent}/copilot/billing/seats` | Live seats: stable numeric user ID, org, plan, seat start, pending cancellation, last activity | Authoritative for *now*, and the anchor for stable identity |
 | `GET /enterprises/{ent}/consumed-licenses` | `github_com_saml_name_id`, name, verified emails | The IdP identity survives a login change |
-| `GET /scim/v2/enterprises/{ent}/Users` | SCIM `id`, `externalId`, `userName` | EMU only: maps the SCIM ID that replaced a removed user's login back to a person |
+| `GET /enterprises/{ent}/audit-log` | `user.rename` and `external_identity.*` events: `old_login`, `user`, `user_id`, IdP username/NameID | The only *retrospective* identity source — it says what a login **used to be**, so a hashed handle in an old report can be traced back |
 
 Every observation is folded into an **identity ledger** in `out/identity/`, keyed by the numeric
 GitHub user ID (which never changes) and indexed by every login, SAML NameID, SCIM ID and email
-ever seen for that person. A report row whose username is now `7f3c9d2a-…` is resolved back
-through the ledger and shown under the real name, flagged `renamed`.
+ever seen for that person. A report row whose username is now `aa2bbd3898b8910656bb0eaadd1c25_acme`
+is resolved back through the ledger and shown under the real name, flagged `renamed`.
+
+The audit log is what makes that resolution possible. A single `user.rename` event carries both
+halves of the change at once:
+
+```jsonc
+{
+  "action": "user.rename",
+  "old_login": "Subhra-10834188_LTIMGHCE",           // the handle the old report embedded
+  "user":     "aa2bbd3898b8910656bb0eaadd1c25_LTIMGHCE", // the handle it became
+  "user_id":  238008493,                             // immutable anchor
+  "external_identity_username": "subhra@example.com" // the IdP identity
+}
+```
+
+Replaying those events oldest-to-newest reconstructs each person's full login history, so the
+ledger can bridge a months-old report row to the person who is still on the seat today.
 
 Two records are treated as the same person when they **agree** on any strong identifier — a
 numeric user ID, a SAML NameID or a SCIM ID — even if everything else about them has since been
@@ -174,7 +194,8 @@ The seats API is a point-in-time view, so these snapshots are what let you recon
 for a month you did not have the tool running. If you need to backfill further, the enterprise
 audit log carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled` — walk them backwards
-from today's roster. Audit log retention is limited, so start snapshotting now.
+from today's roster. Note the tool already reads the audit log for *identity*, but not for these
+seat-lifecycle actions. Enterprise audit retention is **180 days**, so start snapshotting now.
 
 The roster costs one extra export plus a few paginated reads. Turn it off with
 `INCLUDE_ROSTER=false`, the **Include licence holders with no usage** checkbox, or `--no-roster`.
@@ -296,7 +317,8 @@ All optional except the token; see `.env.example`.
 | `LICENSE_REPORT` | `true` | Request the `detailed` export and read its Copilot licence rows |
 | `SEAT_ROSTER` | `true` | Read the live Copilot seat roster |
 | `CONSUMED_LICENSES` | `true` | Read consumed licences for the SAML NameID |
-| `SCIM_LOOKUP` | `true` | Read EMU SCIM users to resolve SCIM IDs (no-op on non-EMU) |
+| `AUDIT_LOG` | `true` | Read the enterprise audit log to resolve rewritten logins (needs `read:audit_log`) |
+| `AUDIT_LOOKBACK_DAYS` | `180` | How far back to read the audit log; retention caps it at 180 |
 | `LEDGER_ENABLED` | `true` | Persist the identity ledger in `out/identity/` |
 | `LOG_ENABLED` | `true` | Write the detailed step log to disk |
 | `LOG_DIR` | `out/logs` | Where log files go (relative paths resolve from the repo root) |

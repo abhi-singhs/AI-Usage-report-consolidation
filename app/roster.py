@@ -12,9 +12,9 @@ Four sources, in decreasing order of authority for a *past* month:
 ``/enterprises/{ent}/consumed-licenses``
     Enterprise licence consumption, including ``github_com_saml_name_id`` - the IdP
     identity that survives a login change.
-``/scim/v2/enterprises/{ent}/Users``
-    EMU only. Maps the SCIM identifier that replaces a deprovisioned user's login back
-    to a real person.
+``/enterprises/{ent}/audit-log``
+    Login *history*. ``user.rename`` events pair the handle a past report embedded with
+    the handle it became, which is what makes an old report row traceable to a person.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from . import identity as ident
 from .aggregate import norm, to_date, to_number
+from .audit_log import fetch_audit_events
 from .config import IDENTITY_DIR, LICENSE_REPORT_TYPE, Settings, today_utc
 from .github_client import GitHubClient, GitHubError
 from .logging_setup import get_logger
@@ -297,26 +298,6 @@ async def fetch_consumed_licenses(client: GitHubClient, enterprise: str) -> list
     return await _paginate(client, f"/enterprises/{enterprise}/consumed-licenses", extract)
 
 
-async def fetch_scim_users(client: GitHubClient, enterprise: str) -> list[dict[str, Any]]:
-    """List EMU SCIM users. Returns ``[]`` when the enterprise is not EMU."""
-    resources: list[dict[str, Any]] = []
-    start_index = 1
-    for _ in range(MAX_PAGES):
-        data = await client.get_json(
-            f"/scim/v2/enterprises/{enterprise}/Users",
-            params={"startIndex": start_index, "count": PER_PAGE},
-        )
-        if not isinstance(data, Mapping):
-            break
-        batch = [item for item in (data.get("Resources") or []) if isinstance(item, dict)]
-        resources.extend(batch)
-        total = data.get("totalResults")
-        if len(batch) < PER_PAGE or (isinstance(total, int) and len(resources) >= total):
-            break
-        start_index += len(batch)
-    return resources
-
-
 # --------------------------------------------------------------------------
 # assembly
 # --------------------------------------------------------------------------
@@ -475,7 +456,7 @@ async def build_roster(
         license_report=settings.license_report,
         seat_roster=settings.seat_roster,
         consumed_licenses=settings.consumed_licenses,
-        scim_lookup=settings.scim_lookup,
+        audit_log=settings.audit_log,
     )
 
     # 1. Historical entitlement: Copilot licence rows in the detailed usage report.
@@ -601,36 +582,73 @@ async def build_roster(
                 identities=observed,
             )
 
-    # 4. EMU only: map the SCIM identifier that replaces a removed user's login.
-    if settings.scim_lookup:
-        notify("phase", phase="roster", message="Reading SCIM identities")
+    # 4. Login history: what a handle in an old report has since become.
+    if settings.audit_log:
+        notify("phase", phase="roster", message="Reading the audit log for login history")
         try:
-            scim_users = await fetch_scim_users(client, enterprise)
+            pull = await fetch_audit_events(
+                client, enterprise, lookback_days=settings.audit_lookback_days
+            )
         except GitHubError as exc:
-            notify("roster_source", source="scim", ok=False, error=str(exc))
-            log.debug(
-                "SCIM lookup unavailable (expected on non-EMU enterprises)",
+            notify("roster_source", source="audit_log", ok=False, error=str(exc))
+            log.warning(
+                "audit log unavailable",
                 step="roster_source",
-                source="scim",
+                source="audit_log",
                 error=str(exc),
             )
         else:
-            observed = 0
-            for user in scim_users:
-                observation = ident.from_scim_user(user)
-                if observation is not None:
+            if pull.all_failed:
+                # Reading the audit log needs read:audit_log, which is a different scope
+                # from the billing permission the rest of the tool runs on, so a token
+                # that works everywhere else can still be refused here.
+                roster.warnings.append(
+                    "The audit log could not be read, so a login that has been renamed "
+                    "or deprovisioned since the report ran cannot be traced back to a "
+                    f"person. Check the token carries read:audit_log ({pull.error_summary()})."
+                )
+                notify(
+                    "roster_source", source="audit_log", ok=False, error=pull.error_summary()
+                )
+                log.warning(
+                    "audit log unreadable for every action",
+                    step="roster_source",
+                    source="audit_log",
+                    error=pull.error_summary(),
+                )
+            else:
+                observed = 0
+                renames = 0
+                for event in pull.events:
+                    observation = ident.from_audit_event(event)
+                    if observation is None:
+                        continue
                     roster.ledger.observe(observation)
                     observed += 1
-            if scim_users:
-                roster.sources.append("scim")
-            notify("roster_source", source="scim", ok=True, users=len(scim_users))
-            log.info(
-                "SCIM identities applied",
-                step="roster_source",
-                source="scim",
-                users=len(scim_users),
-                identities=observed,
-            )
+                    if event.get("old_login"):
+                        renames += 1
+                if pull.events:
+                    roster.sources.append("audit_log")
+                if pull.failures:
+                    roster.warnings.append(
+                        "Part of the audit log could not be read, so some login history "
+                        f"may be missing ({pull.error_summary()})."
+                    )
+                notify(
+                    "roster_source",
+                    source="audit_log",
+                    ok=True,
+                    events=len(pull.events),
+                    renames=renames,
+                )
+                log.info(
+                    "audit log applied",
+                    step="roster_source",
+                    source="audit_log",
+                    events=len(pull.events),
+                    identities=observed,
+                    renames=renames,
+                )
 
     # Collapse records that the ledger has since joined onto one person.
     before_reconcile = len(roster.seats)
@@ -707,6 +725,5 @@ __all__ = [
     "build_roster",
     "fetch_consumed_licenses",
     "fetch_copilot_seats",
-    "fetch_scim_users",
     "is_copilot_license_row",
 ]

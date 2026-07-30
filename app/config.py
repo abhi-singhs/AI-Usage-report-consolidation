@@ -84,7 +84,8 @@ class Settings:
     license_report: bool = True
     seat_roster: bool = True
     consumed_licenses: bool = True
-    scim_lookup: bool = True
+    audit_log: bool = True
+    audit_lookback_days: int = 180
     ledger_enabled: bool = True
 
     @classmethod
@@ -108,7 +109,8 @@ class Settings:
             license_report=_env_bool("LICENSE_REPORT", True),
             seat_roster=_env_bool("SEAT_ROSTER", True),
             consumed_licenses=_env_bool("CONSUMED_LICENSES", True),
-            scim_lookup=_env_bool("SCIM_LOOKUP", True),
+            audit_log=_env_bool("AUDIT_LOG", True),
+            audit_lookback_days=max(1, _env_int("AUDIT_LOOKBACK_DAYS", 180)),
             ledger_enabled=_env_bool("LEDGER_ENABLED", True),
         )
 
