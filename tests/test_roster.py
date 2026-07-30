@@ -9,6 +9,7 @@ import time
 import pytest
 
 from app import aggregate as agg
+from app import audit_log
 from app import identity as ident
 from app.config import Settings
 from app.engine import collect
@@ -50,6 +51,52 @@ def usage_rows(_start: str, _end: str):
         {"date": "2026-07-01", "organization": "acme", "user": "ana", "ai_credits": "12"},
         {"date": "2026-07-02", "organization": "acme", "user": "ana", "ai_credits": "8"},
     ]
+
+
+def rename_event(
+    *,
+    old_login: str,
+    new_login: str,
+    user_id: int | None = None,
+    idp_username: str | None = None,
+    name_id: str | None = None,
+    ts: int = 1_780_000_000_000,
+):
+    """A ``user.rename`` audit entry, shaped like the real payload."""
+    return {
+        "@timestamp": ts,
+        "created_at": ts,
+        "action": "user.rename",
+        "actor": "acme_admin",
+        "actor_id": 1,
+        "user": new_login,
+        "old_login": old_login,
+        "user_id": user_id,
+        "external_identity_nameid": name_id,
+        "external_identity_username": idp_username,
+    }
+
+
+def identity_event(
+    action: str,
+    *,
+    login: str,
+    user_id: int | None = None,
+    idp_username: str | None = None,
+    name_id: str | None = None,
+    ts: int = 1_780_000_000_000,
+):
+    """An ``external_identity.*`` audit entry."""
+    return {
+        "@timestamp": ts,
+        "created_at": ts,
+        "action": action,
+        "actor": "acme_admin",
+        "user": login,
+        "user_id": user_id,
+        "external_identity_nameid": name_id,
+        "external_identity_username": idp_username,
+    }
 
 
 def licence_rows(_start: str, _end: str):
@@ -111,6 +158,16 @@ def test_scim_style_logins_are_recognised_as_opaque():
     assert not ident.is_opaque_login("ana_acme")
 
 
+def test_a_deprovisioned_emu_handle_is_recognised_as_opaque():
+    """What an EMU login becomes once the account is gone: hex plus the shortcode."""
+    assert ident.is_opaque_login("aa2bbd3898b8910656bb0eaadd1c25_LTIMGHCE")
+    assert ident.is_opaque_login("4fa7148c4a46637ec5f0b1393f58ae_ACME")
+    # Real handles that merely look similar must survive.
+    assert not ident.is_opaque_login("Subhra-10834188_LTIMGHCE")
+    assert not ident.is_opaque_login("decaf_acme")
+    assert not ident.is_opaque_login("ana_acme")
+
+
 def test_ledger_joins_a_renamed_user_to_their_original_login():
     ledger = ident.Ledger()
     ledger.observe(ident.Identity(user_id=42, login="ana", name="Ana Diaz"))
@@ -127,7 +184,8 @@ def test_ledger_joins_a_renamed_user_to_their_original_login():
     assert "7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f" in resolved.aliases
 
 
-def test_ledger_bridges_scim_id_to_a_saml_identity():
+def test_ledger_bridges_an_audit_rename_to_a_saml_identity():
+    """The audit log carries the IdP identity, which joins it to consumed-licences."""
     ledger = ident.Ledger()
     ledger.observe(
         ident.from_consumed_license(
@@ -140,24 +198,73 @@ def test_ledger_bridges_scim_id_to_a_saml_identity():
         )
     )
     ledger.observe(
-        ident.from_scim_user(
-            {
-                "id": "scim-123",
-                "externalId": "bo@acme.com",
-                "userName": "bo_acme",
-                "displayName": "Bo Chen",
-                "active": False,
-                "emails": [{"value": "bo@acme.com", "primary": True}],
-            }
+        ident.from_audit_event(
+            rename_event(
+                old_login="bo",
+                new_login="aa2bbd3898b8910656bb0eaadd1c25_acme",
+                user_id=77,
+                idp_username="bo@acme.com",
+            )
+        )
+    )
+    ledger.observe(
+        ident.from_audit_event(
+            identity_event(
+                "external_identity.deprovision",
+                login="aa2bbd3898b8910656bb0eaadd1c25_acme",
+                user_id=77,
+                idp_username="bo@acme.com",
+            )
         )
     )
 
-    by_scim = ledger.resolve("scim-123")
-    assert by_scim is not None
-    assert by_scim.display_name == "Bo Chen"
-    assert by_scim.active is False
-    assert ledger.resolve("bo") is by_scim
-    assert by_scim.organizations == ["acme"]
+    by_hash = ledger.resolve("aa2bbd3898b8910656bb0eaadd1c25_acme")
+    assert by_hash is not None
+    assert by_hash.display_name == "Bo Chen"
+    assert by_hash.user_id == 77
+    assert by_hash.active is False
+    assert ledger.resolve("bo") is by_hash
+    assert by_hash.organizations == ["acme"]
+
+
+def test_a_rename_chain_collapses_to_one_person():
+    """Several hops must leave one identity holding every handle it ever wore."""
+    ledger = ident.Ledger()
+    for old, new in (("ana", "ana-diaz"), ("ana-diaz", "adiaz_acme")):
+        ledger.observe(
+            ident.from_audit_event(rename_event(old_login=old, new_login=new, user_id=42))
+        )
+
+    assert len(ledger) == 1
+    record = ledger.resolve("ana")
+    assert record is not None
+    assert record.user_id == 42
+    assert ledger.resolve("ana-diaz") is record
+    assert ledger.resolve("adiaz_acme") is record
+
+
+def test_an_audit_event_does_not_claim_a_scim_id():
+    """Recording an opaque handle as `scim_id` here would let a second opaque handle
+    for the same person read as a contradiction and block the merge."""
+    observation = ident.from_audit_event(
+        rename_event(
+            old_login="dee_acme",
+            new_login="aa2bbd3898b8910656bb0eaadd1c25_acme",
+            user_id=9,
+            idp_username="dee@acme.com",
+        )
+    )
+    assert observation.scim_id is None
+    assert observation.scim_external_id == "dee@acme.com"
+    assert observation.emails == ["dee@acme.com"]
+    assert set(observation.aliases) == {"dee_acme", "aa2bbd3898b8910656bb0eaadd1c25_acme"}
+    # The readable handle is what a human should see, not the hash it became.
+    assert observation.display_name == "dee_acme"
+
+
+def test_an_audit_event_without_a_usable_subject_is_ignored():
+    assert ident.from_audit_event({"action": "user.rename"}) is None
+    assert ident.from_audit_event({}) is None
 
 
 def test_ledger_round_trips_through_disk(tmp_path):
@@ -201,12 +308,12 @@ async def test_zero_usage_licence_holders_appear_in_the_user_report():
 
 @pytest.mark.asyncio
 async def test_usage_from_a_removed_user_resolves_back_to_a_person():
-    """A user removed mid-cycle shows up in usage under a SCIM ID, not a handle."""
-    scim_id = "7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f"
+    """A user removed mid-cycle shows up in usage under a hashed handle, not a name."""
+    hashed = "aa2bbd3898b8910656bb0eaadd1c25_acme"
 
     def rows(_start: str, _end: str):
         return [
-            {"date": "2026-07-01", "organization": "acme", "user": scim_id, "ai_credits": "30"}
+            {"date": "2026-07-01", "organization": "acme", "user": hashed, "ai_credits": "30"}
         ]
 
     api = FakeGitHub(
@@ -220,14 +327,13 @@ async def test_usage_from_a_removed_user_resolves_back_to_a_person():
                 "github_com_saml_name_id": "dee@acme.com",
             }
         ],
-        scim_users=[
-            {
-                "id": scim_id,
-                "externalId": "dee@acme.com",
-                "userName": "dee_acme",
-                "displayName": "Dee Okafor",
-                "active": False,
-            }
+        audit_events=[
+            rename_event(
+                old_login="dee",
+                new_login=hashed,
+                user_id=55,
+                idp_username="dee@acme.com",
+            )
         ],
     )
     result = await collect(
@@ -237,12 +343,105 @@ async def test_usage_from_a_removed_user_resolves_back_to_a_person():
     report = agg.user_report(result.rows, result.schema, result.roster)
     orphan = next(u for u in report["users"] if u["credits"] == 30.0)
 
-    # The opaque SCIM ID in the report is resolved back to the real person.
+    # The hashed handle in the report is resolved back to the real person.
     assert orphan["display_name"] == "Dee Okafor"
-    assert orphan["report_login"] == scim_id
+    assert orphan["report_login"] == hashed
     assert orphan["identity_resolved"] is True
     assert orphan["status"] == "usage_unlicensed"
     assert report["totals"]["identities_resolved"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_audit_log_is_queried_per_action_with_a_created_bound():
+    """Without an explicit `created:` the API silently returns only three months."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+    )
+    await collect(
+        BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+
+    phrases = [url for _method, url in api.calls if "audit-log" in url]
+    assert len(phrases) == len(audit_log.AUDIT_ACTIONS)
+    assert all("created%3A%3E%3D" in url or "created:>=" in url for url in phrases)
+    for action in audit_log.AUDIT_ACTIONS:
+        assert any(action in url for url in phrases), action
+
+
+def test_an_unusable_lookback_window_falls_back_to_full_retention():
+    """A zero or negative window must not silently collapse to a one-day query."""
+    full = audit_log.since_date(audit_log.MAX_LOOKBACK_DAYS)
+
+    assert audit_log.since_date(9999) == full, "retention ceiling not applied"
+    assert audit_log.since_date(0) == full
+    assert audit_log.since_date(-5) == full
+    assert audit_log.since_date(30) > full, "a valid window must still be honoured"
+
+
+@pytest.mark.asyncio
+async def test_the_audit_log_follows_its_link_cursor():
+    """Pagination is a Link header cursor, not page=N."""
+    events = [
+        rename_event(old_login=f"old{i}", new_login=f"new{i}", user_id=1000 + i)
+        for i in range(7)
+    ]
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=lambda _s, _e: [],
+        audit_events=events,
+        audit_page_size=3,
+    )
+    settings = BASE.merge(audit_lookback_days=30)
+    result = await collect(
+        settings, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+
+    assert result.roster is not None
+    # Every page was walked, so every renamed handle resolves.
+    for i in range(7):
+        assert result.roster.ledger.resolve(f"old{i}") is not None
+    rename_calls = [url for _m, url in api.calls if "action%3Auser.rename" in url]
+    assert len(rename_calls) > 1, "the cursor was never followed"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_audit_log_warns_instead_of_failing():
+    """read:audit_log is a different scope from the billing permission, so a token
+    that works everywhere else can still be refused here."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_status=403,
+    )
+    result = await collect(
+        BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+
+    assert result.roster is not None
+    assert {r.login for r in result.roster.seats.values()} == {"ana", "bo"}
+    assert any("read:audit_log" in w for w in result.warnings)
+    assert "audit_log" not in result.roster.sources
+
+
+@pytest.mark.asyncio
+async def test_a_partly_readable_audit_log_still_applies_what_it_got():
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=lambda _s, _e: [],
+        audit_events=[rename_event(old_login="ana", new_login="ana_acme", user_id=3)],
+        audit_action_status={"external_identity.update": 403},
+    )
+    result = await collect(
+        BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+
+    assert result.roster is not None
+    assert result.roster.ledger.resolve("ana") is not None
+    assert "audit_log" in result.roster.sources
+    assert any("some login history may be missing" in w for w in result.warnings)
 
 
 @pytest.mark.asyncio
@@ -251,7 +450,7 @@ async def test_roster_survives_an_unavailable_seat_endpoint():
         rows_for=usage_rows,
         license_rows_for=licence_rows,
         seats_status=403,
-        scim_status=404,
+        audit_status=403,
     )
     result = await collect(
         BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
@@ -343,25 +542,30 @@ async def test_long_ranges_skip_the_31_day_capped_licence_export():
 def test_a_late_bridging_observation_collapses_earlier_records(tmp_path):
     """One person seen through three sources must not end up as three rows.
 
-    Each observation is minted before it is linkable to the others: the licence report
-    only knows a login, the consumed-licences row only a SAML NameID, and only the SCIM
-    user carries both. The SCIM record is the bridge, so all three must collapse.
+    Each observation is minted before it is linkable to the others: the usage report
+    only knows a login, the consumed-licences row only a SAML NameID, and only the
+    audit rename carries both plus the handle the login became.
     """
+    hashed = "aa2bbd3898b8910656bb0eaadd1c25_acme"
     ledger = ident.Ledger()
     ledger.observe(ident.from_usage_login("dee_acme"))
     ledger.observe(
         ident.from_consumed_license(
-            {"github_com_login": "", "github_com_saml_name_id": "dee@acme.com"}
+            {
+                "github_com_login": "",
+                "github_com_name": "Dee Okafor",
+                "github_com_saml_name_id": "dee@acme.com",
+            }
         )
     )
     ledger.observe(
-        ident.from_scim_user(
-            {
-                "id": "7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f",
-                "externalId": "dee@acme.com",
-                "userName": "dee_acme",
-                "displayName": "Dee Okafor",
-            }
+        ident.from_audit_event(
+            rename_event(
+                old_login="dee_acme",
+                new_login=hashed,
+                user_id=31,
+                idp_username="dee@acme.com",
+            )
         )
     )
 
@@ -372,8 +576,8 @@ def test_a_late_bridging_observation_collapses_earlier_records(tmp_path):
     assert len(reloaded) == 1
     by_login = reloaded.resolve("dee_acme")
     by_saml = reloaded.resolve("dee@acme.com")
-    by_scim = reloaded.resolve("7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f")
-    assert by_login is by_saml is by_scim
+    by_hash = reloaded.resolve(hashed)
+    assert by_login is by_saml is by_hash
     assert by_login.display_name == "Dee Okafor"
 
 
@@ -533,12 +737,13 @@ def test_a_reissued_identity_is_kept_apart_rather_than_guessed_at():
 def test_a_recycled_handle_never_fuses_two_people_without_numeric_ids():
     """The destructive half of that ambiguity, across two full roster passes.
 
-    `from_consumed_license`, `from_scim_user` and `from_usage_login` never supply a
-    numeric user ID, so an EMU enterprise cannot rely on it to keep people apart.
+    `from_consumed_license` and `from_usage_login` never supply a numeric user ID, and
+    an audit event is not guaranteed to carry one either, so an EMU enterprise cannot
+    rely on it to keep people apart.
     """
 
-    def roster_pass(ledger, *, login, name, name_id, scim_id):
-        ledger.observe(ident.from_usage_login(scim_id))
+    def roster_pass(ledger, *, login, name, name_id, hashed):
+        ledger.observe(ident.from_usage_login(hashed))
         ledger.observe(
             ident.from_consumed_license(
                 {"github_com_login": login, "github_com_name": name,
@@ -546,19 +751,41 @@ def test_a_recycled_handle_never_fuses_two_people_without_numeric_ids():
             )
         )
         ledger.observe(
-            ident.from_scim_user({"id": scim_id, "externalId": name_id,
-                                  "userName": login, "displayName": name})
+            ident.from_audit_event(
+                rename_event(old_login=login, new_login=hashed, idp_username=name_id)
+            )
         )
 
     ledger = ident.Ledger()
     roster_pass(ledger, login="contractor", name="Ana Alvarez",
-                name_id="ana@acme.com", scim_id="6b1f0e42-7c3d-4a19-9e52-8d0a3f7c1b64")
+                name_id="ana@acme.com", hashed="6b1f0e427c3d4a199e528d0a3f7c1b64_acme")
     assert len(ledger) == 1
     roster_pass(ledger, login="contractor", name="Bo Baxter",
-                name_id="bo@acme.com", scim_id="c4a7d9e1-2f68-4b53-8a07-1e9d6c2b5f30")
+                name_id="bo@acme.com", hashed="c4a7d9e12f684b538a071e9d6c2b5f30_acme")
 
     assert len(ledger) == 2, "a recycled handle fused two people"
     assert {i.display_name for i in ledger.all()} == {"Ana Alvarez", "Bo Baxter"}
+
+
+def test_an_audit_user_id_keeps_a_recycled_handle_apart():
+    """When the audit log does supply the numeric ID, it settles the question outright."""
+    ledger = ident.Ledger()
+    ledger.observe(
+        ident.from_audit_event(
+            rename_event(old_login="contractor", new_login="ana_acme", user_id=101,
+                         idp_username="ana@acme.com")
+        )
+    )
+    ledger.observe(
+        ident.from_audit_event(
+            rename_event(old_login="contractor", new_login="bo_acme", user_id=202,
+                         idp_username="bo@acme.com")
+        )
+    )
+
+    assert len(ledger) == 2
+    assert ledger.resolve("ana_acme").user_id == 101
+    assert ledger.resolve("bo_acme").user_id == 202
 
 
 def test_a_login_never_outvotes_a_strong_identifier():
@@ -602,10 +829,10 @@ def test_key_collisions_always_mean_the_same_person():
 
 
 def test_the_deprovisioned_emu_bridge_leaves_no_orphan():
-    """The opaque login is a SCIM resource id, so it must match the SCIM user."""
-    scim_id = "7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f"
+    """The hashed handle in the report must join the person the audit log names."""
+    hashed = "aa2bbd3898b8910656bb0eaadd1c25_acme"
     ledger = ident.Ledger()
-    ledger.observe(ident.from_usage_login(scim_id))
+    ledger.observe(ident.from_usage_login(hashed))
     ledger.observe(
         ident.from_consumed_license(
             {"github_com_login": "dee", "github_com_name": "Dee Okafor",
@@ -613,12 +840,14 @@ def test_the_deprovisioned_emu_bridge_leaves_no_orphan():
         )
     )
     ledger.observe(
-        ident.from_scim_user({"id": scim_id, "externalId": "dee@acme.com",
-                              "userName": "dee_acme", "displayName": "Dee Okafor"})
+        ident.from_audit_event(
+            rename_event(old_login="dee", new_login=hashed, user_id=12,
+                         idp_username="dee@acme.com")
+        )
     )
 
     assert len(ledger) == 1, "the usage record was left as an orphan"
-    assert ledger.resolve(scim_id).display_name == "Dee Okafor"
+    assert ledger.resolve(hashed).display_name == "Dee Okafor"
 
 
 def test_a_recycled_login_resolves_to_its_current_holder(tmp_path):

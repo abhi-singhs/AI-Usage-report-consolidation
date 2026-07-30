@@ -42,6 +42,7 @@ app/
   github_client.py Async HTTP with retries; artifact download
   reports.py       The usage report export dance: create -> poll -> download -> parse
   roster.py        Licence roster from four sources
+  audit_log.py     Enterprise audit-log reader: rename + external-identity events
   identity.py      The identity ledger: who is who, across renames and SCIM IDs
   aggregate.py     Schema detection, per-day rollup, and the roster-usage join
   engine.py        Orchestration: collection strategy + roster pass
@@ -52,9 +53,10 @@ app/
 ```
 
 The dependency direction is one-way: `main`/`cli` → `jobs` → `engine` → {`reports`, `roster`} →
-{`github_client`, `identity`} → `ratelimit`/`config`. `aggregate` is a leaf that everything reads
-from and nothing in it reaches back out — which is why `roster.py` imports from `aggregate.py` and
-never the reverse. `logging_setup` sits below everything and imports only `config`.
+{`github_client`, `identity`, `audit_log`} → `ratelimit`/`config`. `aggregate` is a leaf that
+everything reads from and nothing in it reaches back out — which is why `roster.py` imports from
+`aggregate.py` and never the reverse. `logging_setup` sits below everything and imports only
+`config`.
 
 ```mermaid
 flowchart TD
@@ -65,11 +67,11 @@ flowchart TD
     ROS --> REP2[reports.fetch_export<br/>detailed]
     ROS --> SEATS[copilot/billing/seats]
     ROS --> LIC[consumed-licenses]
-    ROS --> SCIM[scim/v2/.../Users]
+    ROS --> AUD[audit-log]
     REP2 --> LED[(identity ledger)]
     SEATS --> LED
     LIC --> LED
-    SCIM --> LED
+    AUD --> LED
     LED --> RST[Roster: SeatRecord per person]
     REP --> JOIN[aggregate.user_report]
     RST --> JOIN
@@ -280,26 +282,40 @@ GET /enterprises/{enterprise}/consumed-licenses?per_page=100&page=N
 Used purely for identity enrichment. `github_com_saml_name_id` is the IdP identity, which persists
 across a GitHub login rename and is therefore a bridge back to a person whose handle has changed.
 
-### 4. SCIM users — the deprovisioned-EMU bridge
+### 4. Audit log — the login-history bridge
 
 ```
-GET /scim/v2/enterprises/{enterprise}/Users?startIndex=1&count=100
-  → {"totalResults": 480, "startIndex": 1, "itemsPerPage": 100,
-     "Resources": [{
-       "id": "7f3c9d2a-1b4e-4c8a-9f6d-2e5b8c1a4d7f",   ← replaces a removed user's login
-       "externalId": "ana@acme.com",
-       "userName": "ana_acme",
-       "displayName": "Ana Diaz",
-       "emails": [{"value": "ana@acme.com", "primary": true}],
-       "active": false}]}
+GET /enterprises/{enterprise}/audit-log
+      ?phrase=action:user.rename created:>=2026-02-01&per_page=100
+  → [{
+       "@timestamp": 1782205486736,
+       "action": "user.rename",
+       "old_login": "Subhra-10834188_LTIMGHCE",             ← the handle old reports embedded
+       "user":     "aa2bbd3898b8910656bb0eaadd1c25_LTIMGHCE", ← the handle it became
+       "user_id":  238008493,                               ← immutable anchor
+       "external_identity_nameid": null,
+       "external_identity_username": "subhra@example.com"}]
 ```
 
-Note the **different pagination dialect** — SCIM uses 1-based `startIndex`/`count`, not
-`page`/`per_page`, so it has its own loop. On a non-EMU enterprise this 404s, which is treated as
-"no SCIM data" rather than an error.
+Four actions are pulled, each as its own query: `user.rename`, `external_identity.provision`,
+`external_identity.deprovision` and `external_identity.update`. Events are sorted oldest-first
+before being fed to the ledger, so "latest observation wins" holds for name and active state.
 
-This is the source that makes a deprovisioned user traceable: the opaque identifier that replaced
-their login *is* the SCIM `id`, so matching on it recovers the real name.
+Three properties of this endpoint shape the implementation:
+
+- **`created:` is mandatory in practice.** Without it the API silently returns only the last
+  three months, against a 180-day retention ceiling. `AUDIT_LOOKBACK_DAYS` (default and maximum
+  180) is rendered into every phrase.
+- **Pagination is cursor-based**, via a `Link: <…&after=…>; rel="next"` header rather than
+  `page=N`, so `_paginate` cannot be reused. `httpx.Response.links` parses it and
+  `GitHubClient.url()` passes the absolute cursor URL through unchanged.
+- **The scope is different.** `read:audit_log` is not implied by `manage_billing:enterprise`,
+  so a token that works everywhere else may 403 here. Each action is fetched independently and
+  a failure downgrades to a warning; the roster is still produced without login history.
+
+This is the source that makes a deprovisioned or renamed user traceable. Unlike the seats and
+SCIM views, which describe who exists *now*, a rename event records what a login **used to be** —
+which is precisely what a months-old usage report needs.
 
 ### Pagination guard
 
@@ -553,7 +569,8 @@ The roster degrades one source at a time rather than all-or-nothing:
 | Range longer than 31 days | Warning naming the cap; licence export skipped |
 | Seats API forbidden | Warning; licence export alone still produces a roster |
 | Consumed licences forbidden | Warning; identity enrichment is thinner |
-| SCIM 404 (non-EMU) | Treated as "no SCIM data", not an error |
+| Audit log forbidden (`read:audit_log` missing) | Warning; login history is dropped, roster still built |
+| Some audit actions readable, others not | The readable ones are applied; a warning names the gap |
 | No roster at all | Warning explaining that zero-usage holders cannot be listed |
 | A day fails in per-day mode | That day is recorded as failed; the rest of the run continues |
 
@@ -569,8 +586,14 @@ after how many retries — is in `out/logs/jobs/<job_id>.log`.
 months but only 31 days at a time. For months where neither is available, the enterprise audit log
 carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled`, which can be walked
-backwards from today's roster. Audit log retention is limited, which is the argument for letting the
-seat snapshots accumulate now.
+backwards from today's roster. Those seat-lifecycle actions are deliberately **not** pulled — the
+audit source here resolves identity, not entitlement. Audit retention is 180 days either way, which
+is the argument for letting the seat snapshots accumulate now.
+
+**Identity resolution has a 180-day horizon.** A login rewritten more than 180 days ago has no
+surviving audit event, so a very old usage report can still contain an unresolvable handle. The
+persisted ledger is the mitigation: once a rename has been observed it is remembered permanently,
+so running the tool regularly is what keeps the far past readable.
 
 **One irreducible ambiguity.** Same handle, different SAML NameID, nothing else in common is either
 one person whose identity was re-issued or a handle that was released and reassigned. Nothing in the
@@ -597,6 +620,6 @@ individual sources rather than failing the run.
 | Usage + licence exports | `manage_billing:enterprise` | Enterprise → *Enterprise billing* (read) |
 | Copilot seats | `manage_billing:copilot` or `read:enterprise` | Enterprise → *Copilot Business* (read) |
 | Consumed licences | `read:enterprise` | Enterprise admin read |
-| EMU SCIM users | `scim:enterprise` | Enterprise → *SCIM provisioning* (read) |
+| Audit log (login history) | `read:audit_log` | Enterprise → *Audit log* (read) |
 
 The token must belong to an enterprise owner or billing manager.

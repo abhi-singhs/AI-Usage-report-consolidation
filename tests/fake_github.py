@@ -27,10 +27,16 @@ class FakeGitHub:
     # roster sources
     seats: list[dict[str, Any]] = field(default_factory=list)
     consumed_licenses: list[dict[str, Any]] = field(default_factory=list)
-    scim_users: list[dict[str, Any]] = field(default_factory=list)
+    audit_events: list[dict[str, Any]] = field(default_factory=list)
     license_rows_for: Callable[[str, str], list[dict[str, Any]]] | None = None
     seats_status: int = 200
-    scim_status: int = 200
+    audit_status: int = 200
+    # Cap the page size the audit log serves, so cursor pagination can be exercised
+    # without generating a hundred events.
+    audit_page_size: int | None = None
+    # Per-action overrides, so a token allowed to read one category but not another
+    # can be simulated.
+    audit_action_status: dict[str, int] = field(default_factory=dict)
 
     exports: dict[str, dict[str, Any]] = field(default_factory=dict)
     polls: dict[str, int] = field(default_factory=dict)
@@ -111,24 +117,33 @@ class FakeGitHub:
                 },
             )
 
-        if path.endswith("/scim/v2/enterprises") or "/scim/v2/enterprises/" in path:
-            if self.scim_status != 200:
+        if path.endswith("/audit-log") and request.method == "GET":
+            phrase = request.url.params.get("phrase", "")
+            action = ""
+            for token in phrase.split():
+                if token.startswith("action:"):
+                    action = token.split(":", 1)[1]
+            status = self.audit_action_status.get(action, self.audit_status)
+            if status != 200:
                 return httpx.Response(
-                    self.scim_status, headers=self._headers(), json={"message": "Not Found"}
+                    status, headers=self._headers(), json={"message": "Forbidden"}
                 )
-            start_index = int(request.url.params.get("startIndex", 1))
-            count = int(request.url.params.get("count", 100))
-            window = self.scim_users[start_index - 1 : start_index - 1 + count]
-            return httpx.Response(
-                200,
-                headers=self._headers(),
-                json={
-                    "totalResults": len(self.scim_users),
-                    "startIndex": start_index,
-                    "itemsPerPage": len(window),
-                    "Resources": window,
-                },
-            )
+            matching = [
+                event
+                for event in self.audit_events
+                if not action or event.get("action") == action
+            ]
+            per_page = int(request.url.params.get("per_page", 100))
+            if self.audit_page_size:
+                per_page = min(per_page, self.audit_page_size)
+            after = int(request.url.params.get("after", 0))
+            window = matching[after : after + per_page]
+            headers = self._headers()
+            if after + per_page < len(matching):
+                # The real cursor URL carries the original query, so echo the whole URL.
+                nxt = request.url.copy_set_param("after", after + per_page)
+                headers["link"] = f'<{nxt}>; rel="next"'
+            return httpx.Response(200, headers=headers, json=window)
 
         if self._limit_hits < self.rate_limit_hits and request.method == "POST":
             self._limit_hits += 1

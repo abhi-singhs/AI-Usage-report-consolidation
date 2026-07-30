@@ -1,13 +1,14 @@
 """A durable identity ledger, so a user stays traceable when their login changes.
 
 Usage reports embed the *login as it was when the export ran*. That is not a stable
-key: EMU deprovisioning rewrites a login to an opaque SCIM identifier, and ordinary
-renames happen too. The stable keys are the numeric GitHub user ID, the SAML
-``NameID`` and the SCIM ``externalId``.
+key: EMU deprovisioning rewrites a login to an opaque identifier, and ordinary renames
+happen too. The stable keys are the numeric GitHub user ID, the SAML ``NameID`` and the
+IdP identity behind them.
 
 This module keeps a small on-disk ledger keyed by those stable identifiers, records
 every login ever observed for each person, and resolves an arbitrary report username
-back to a canonical identity.
+back to a canonical identity. The login *history* that makes an old report row
+resolvable comes from the enterprise audit log - see :mod:`app.audit_log`.
 """
 
 from __future__ import annotations
@@ -26,6 +27,10 @@ from .config import IDENTITY_DIR
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _HEX_RE = re.compile(r"^[0-9a-f]{16,}$", re.I)
 _SCIM_PREFIX_RE = re.compile(r"^(scim[-_]?|user[-_]?)?[0-9a-f-]{20,}$", re.I)
+# What an EMU handle becomes once the account is deprovisioned: a long hex blob keeping
+# the enterprise shortcode suffix, as in ``aa2bbd3898b8910656bb0eaadd1c25_ACME``. The
+# suffix is why the plain hex patterns above miss it.
+_EMU_HASH_RE = re.compile(r"^[0-9a-f]{20,}_[A-Za-z0-9._-]+$", re.I)
 _PLACEHOLDER = {"ghost", "unknown", "deleted user", "n/a", "-", ""}
 
 
@@ -38,7 +43,7 @@ def is_opaque_login(login: Any) -> bool:
     text = str(login or "").strip()
     if text.lower() in _PLACEHOLDER:
         return True
-    if _UUID_RE.match(text) or _HEX_RE.match(text):
+    if _UUID_RE.match(text) or _HEX_RE.match(text) or _EMU_HASH_RE.match(text):
         return True
     # EMU shortcode suffixes (``alice_acme``) are fine; long digit-and-dash blobs are not.
     core = text.split("@")[0]
@@ -544,36 +549,58 @@ def from_consumed_license(user: Mapping[str, Any]) -> Identity | None:
     )
 
 
-def from_scim_user(user: Mapping[str, Any]) -> Identity | None:
-    """Build an observation from a SCIM user resource (EMU only)."""
-    scim_id = user.get("id")
-    external_id = user.get("externalId")
-    user_name = str(user.get("userName") or "").strip()
-    if not any((scim_id, external_id, user_name)):
+def from_audit_event(event: Mapping[str, Any]) -> Identity | None:
+    """Build an observation from an enterprise audit log entry.
+
+    ``user.rename`` is the valuable one: ``old_login`` is the handle a past usage report
+    embedded and ``user`` is what it became, so the pair is the bridge the SCIM roster
+    could never provide. The ``external_identity`` events carry the IdP identity for
+    people who never renamed.
+
+    ``scim_id`` is deliberately left unset. :func:`from_usage_login` stores the opaque
+    handle it saw there, and if this adapter recorded a *different* opaque handle for the
+    same person, :meth:`Ledger._conflicts` would read the mismatch as evidence of two
+    different people and refuse to merge them. ``user_id`` is the stronger anchor anyway,
+    and the login history below is what does the bridging.
+    """
+    if not isinstance(event, Mapping):
         return None
 
-    name = user.get("name")
-    display = user.get("displayName")
-    if not display and isinstance(name, Mapping):
-        display = " ".join(
-            part for part in (name.get("givenName"), name.get("familyName")) if part
-        ).strip() or None
+    action = str(event.get("action") or "").strip()
+    login = str(event.get("user") or "").strip()
+    old_login = str(event.get("old_login") or "").strip()
+    user_id = event.get("user_id")
+    name_id = event.get("external_identity_nameid")
+    idp_username = event.get("external_identity_username")
 
-    emails: list[str] = []
-    for entry in user.get("emails") or []:
-        if isinstance(entry, Mapping) and entry.get("value"):
-            emails.append(str(entry["value"]))
-        elif isinstance(entry, str):
-            emails.append(entry)
+    if not login and not old_login and user_id in (None, ""):
+        return None
+
+    # Every handle this person has worn, current one first.
+    aliases = [value for value in (login, old_login) if value]
+
+    emails = [str(idp_username)] if idp_username and "@" in str(idp_username) else []
+
+    active: bool | None = None
+    if action == "external_identity.deprovision":
+        active = False
+    elif action == "external_identity.provision":
+        active = True
+
+    try:
+        numeric_id = int(user_id) if user_id not in (None, "") else None
+    except (TypeError, ValueError):
+        numeric_id = None
 
     return Identity(
-        login=user_name,
-        name=display,
-        scim_id=str(scim_id) if scim_id else None,
-        scim_external_id=str(external_id) if external_id else None,
+        user_id=numeric_id,
+        login=login or old_login,
+        saml_name_id=str(name_id) if name_id else None,
+        scim_external_id=str(idp_username) if idp_username else None,
         emails=emails,
-        active=user.get("active"),
-        sources=["scim"],
+        aliases=aliases,
+        active=active,
+        sources=["audit_log"],
     )
 
 
@@ -584,9 +611,9 @@ def from_usage_login(login: Any) -> Identity | None:
         return None
     identity = Identity(login=text, sources=["usage_report"])
     if is_opaque_login(text):
-        # The handle GitHub substitutes for a removed EMU account is its SCIM resource
-        # id, not the IdP's externalId. Recording it in the right field is what lets it
-        # match the real SCIM user later instead of looking like a contradiction.
+        # Keep the substituted handle in a strong field rather than only as a login, so
+        # it survives as a lookup key once the audit log supplies the readable handle
+        # this person renamed away from.
         identity.scim_id = text
     return identity
 
@@ -597,7 +624,7 @@ __all__ = [
     "is_opaque_login",
     "from_seat",
     "from_consumed_license",
-    "from_scim_user",
+    "from_audit_event",
     "from_usage_login",
     "now_iso",
 ]
