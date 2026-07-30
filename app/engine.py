@@ -9,6 +9,7 @@ one export per day, fanned out through the shared rate limiter.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Callable
@@ -16,6 +17,7 @@ from typing import Any, Callable
 from . import aggregate as agg
 from .config import Settings, date_range, day_count, validate_enterprise, validate_range
 from .github_client import GitHubClient, GitHubError
+from .logging_setup import get_logger
 from .ratelimit import RateLimiter
 from .reports import ExportResult, ReportError, fetch_export
 from .roster import Roster, build_roster
@@ -23,6 +25,8 @@ from .roster import Roster, build_roster
 EventFn = Callable[[str, dict[str, Any]], None]
 
 MODES = ("auto", "range", "per-day")
+
+log = get_logger(__name__)
 
 
 class Cancelled(RuntimeError):
@@ -97,6 +101,7 @@ async def collect(
 
     def check_cancel() -> None:
         if cancel is not None and cancel.is_set():
+            log.warning("run cancelled", step="cancel", enterprise=slug)
             raise Cancelled("cancelled")
 
     limiter: RateLimiter | None = None
@@ -111,6 +116,21 @@ async def collect(
 
     result = CollectResult(enterprise=slug, start_date=start_s, end_date=end_s)
     notify("phase", phase="starting", message=f"{slug}: {start_s} to {end_s} ({span} day(s))")
+    log.info(
+        "collection starting",
+        step="collect_start",
+        enterprise=slug,
+        start=start_s,
+        end=end_s,
+        days=span,
+        mode=mode,
+        roster=want_roster,
+        concurrency=settings.max_concurrency,
+        api_url=settings.api_url,
+        reuse_existing=settings.reuse_existing,
+        cache_enabled=settings.cache_enabled,
+    )
+    collect_started = time.perf_counter()
 
     async with GitHubClient(
         settings, limiter, transport=transport, on_event=lambda k, p: notify(k, p)
@@ -126,11 +146,15 @@ async def collect(
                     message="Building the Copilot licence roster",
                 )
                 try:
-                    result.roster = await build_roster(
-                        client, slug, start_s, end_s, settings, emit=notify
-                    )
+                    with log.timed("roster", enterprise=slug, range=f"{start_s}..{end_s}") as done:
+                        result.roster = await build_roster(
+                            client, slug, start_s, end_s, settings, emit=notify
+                        )
+                        done["seats"] = len(result.roster.seats)
+                        done["sources"] = ",".join(result.roster.sources) or "none"
                 except (ReportError, GitHubError) as exc:
                     result.warnings.append(f"Could not build the licence roster: {exc}")
+                    log.error("licence roster unavailable", step="roster", error=str(exc))
                 else:
                     result.warnings.extend(result.roster.warnings)
                     if not result.roster.seats:
@@ -139,7 +163,27 @@ async def collect(
                             "cannot be listed. Check the token has enterprise billing and "
                             "read:enterprise access."
                         )
+                        log.warning("no Copilot licences found", step="roster", enterprise=slug)
+            else:
+                log.debug("roster skipped", step="roster", reason="disabled for this run")
+
             notify("phase", phase="aggregating", message="Aggregating per day")
+            for warning in result.warnings:
+                log.warning("run warning", step="warning", detail=warning)
+            log.info(
+                "collection finished",
+                step="collect_done",
+                enterprise=slug,
+                mode_used=result.mode_used,
+                rows=len(result.rows),
+                columns=len(result.headers),
+                exports=len(result.exports),
+                warnings=len(result.warnings),
+                seats=len(result.roster.seats) if result.roster else 0,
+                ms=round((time.perf_counter() - collect_started) * 1000, 1),
+                rate_limit_requests=limiter.state.requests,
+                rate_limit_retries=limiter.state.retries,
+            )
             return result
 
         if mode != "per-day":
@@ -151,12 +195,30 @@ async def collect(
                 total=1,
                 completed=0,
             )
+            log.info(
+                "requesting a single export for the whole range",
+                step="range_export",
+                enterprise=slug,
+                range=f"{start_s}..{end_s}",
+            )
             export = await fetch_export(
                 client, slug, start_s, end_s, settings, emit=notify, label=f"{start_s}..{end_s}"
             )
             schema = agg.detect_schema(export.rows, export.headers)
             notify("phase", phase="range_export", total=1, completed=1)
             result.exports.append({"range": f"{start_s}..{end_s}", **export.meta()})
+            log.info(
+                "range export ready",
+                step="range_export",
+                rows=len(export.rows),
+                columns=len(export.headers),
+                report_id=export.report_id,
+                cached=export.cached,
+                reused=export.reused,
+                date_column=schema.date_column,
+                credit_column=schema.credit_column,
+                user_column=schema.user_column,
+            )
 
             reason = _needs_per_day(export.rows, schema, span) if mode == "auto" else None
             if reason is None:
@@ -173,6 +235,7 @@ async def collect(
 
             result.warnings.append(f"Falling back to per-day exports because {reason}.")
             notify("fallback", reason=reason, days=span)
+            log.warning("falling back to per-day exports", step="fallback", reason=reason, days=span)
 
         # -- per-day fan-out ------------------------------------------------
         days = list(date_range(start_d, end_d))
@@ -184,6 +247,13 @@ async def collect(
             total=len(days),
             completed=0,
         )
+        log.info(
+            "per-day fan-out starting",
+            step="per_day",
+            days=len(days),
+            concurrency=settings.max_concurrency,
+        )
+        fan_out_started = time.perf_counter()
 
         completed = 0
         lock = asyncio.Lock()
@@ -197,6 +267,7 @@ async def collect(
             async with limiter.slot():
                 check_cancel()
                 notify("day_start", date=day_s)
+                log.debug("day export starting", step="day", date=day_s)
                 try:
                     export = await fetch_export(
                         client, slug, day_s, day_s, settings, emit=notify, label=day_s
@@ -206,14 +277,38 @@ async def collect(
                         completed += 1
                         failures.append(f"{day_s}: {exc}")
                     notify("day_error", date=day_s, error=str(exc), completed=completed)
+                    log.error(
+                        "day export failed",
+                        step="day",
+                        date=day_s,
+                        completed=completed,
+                        total=len(days),
+                        error=str(exc),
+                    )
                     return
             async with lock:
                 completed += 1
                 per_day[day_s] = export
             notify("day_done", date=day_s, rows=len(export.rows), completed=completed)
+            log.info(
+                "day export done",
+                step="day",
+                date=day_s,
+                rows=len(export.rows),
+                completed=completed,
+                total=len(days),
+            )
 
         await asyncio.gather(*(one_day(day) for day in days))
         check_cancel()
+        log.info(
+            "per-day fan-out finished",
+            step="per_day",
+            days=len(days),
+            succeeded=len(per_day),
+            failed=len(failures),
+            ms=round((time.perf_counter() - fan_out_started) * 1000, 1),
+        )
 
         rows: list[agg.Row] = []
         headers: list[str] = []
@@ -237,4 +332,11 @@ async def collect(
         result.headers = headers
         result.schema = agg.detect_schema(rows, headers)
         result.mode_used = "per-day"
+        log.info(
+            "per-day rows merged",
+            step="merge",
+            rows=len(rows),
+            columns=len(headers),
+            days=len(per_day),
+        )
         return await finish()

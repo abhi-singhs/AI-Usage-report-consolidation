@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,12 @@ from . import aggregate as agg
 from .config import ConfigError, Settings, ensure_dirs, validate_range
 from .engine import MODES, Cancelled, collect
 from .github_client import GitHubError
+from .logging_setup import configure_logging, get_logger
 from .reports import ReportError
 
 QUIET_EVENTS = {"poll"}
+
+log = get_logger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,6 +62,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-cache", action="store_true", help="Ignore the local cache")
     parser.add_argument("--send-email", action="store_true", help="Ask GitHub to email when ready")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress progress output")
+    parser.add_argument(
+        "--log-file",
+        help="Write the detailed step log here (defaults to out/logs/app.log)",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Verbosity of the log file (default INFO, file handler records DEBUG)",
+    )
+    parser.add_argument(
+        "--no-log-file", action="store_true", help="Do not write a log file for this run"
+    )
     return parser
 
 
@@ -154,6 +170,13 @@ def render_users_table(result: dict[str, Any]) -> str:
 
 async def run(args: argparse.Namespace) -> int:
     ensure_dirs()
+    log_target = configure_logging(
+        force=True,
+        level=args.log_level,
+        path=args.log_file,
+        enabled=False if args.no_log_file else None,
+    )
+
     settings = Settings.from_env().merge(
         token=args.token,
         api_url=args.api_url,
@@ -163,11 +186,30 @@ async def run(args: argparse.Namespace) -> int:
         send_email=True if args.send_email else None,
     )
     if not settings.token:
+        log.error("no GitHub token configured", step="cli_start")
         print("error: no GitHub token. Set GITHUB_TOKEN, use .env, or pass --token.", file=sys.stderr)
         return 2
 
     start_d, end_d = validate_range(args.start, args.end)
     filters = parse_filters(args.filter)
+    log.info(
+        "cli run starting",
+        step="cli_start",
+        enterprise=args.enterprise,
+        start=start_d.isoformat(),
+        end=end_d.isoformat(),
+        mode=args.mode,
+        format=args.format,
+        users=args.users,
+        raw=args.raw,
+        group_by=args.group_by or None,
+        filters=",".join(f"{k}={v}" for k, v in filters.items()) or None,
+        out=args.out,
+        log_file=str(log_target) if log_target else "disabled",
+    )
+    if log_target and not args.quiet:
+        print(f"logging to {log_target}", file=sys.stderr)
+    started = time.perf_counter()
 
     def emit(kind: str, payload: dict[str, Any]) -> None:
         if args.quiet or kind in QUIET_EVENTS:
@@ -205,9 +247,11 @@ async def run(args: argparse.Namespace) -> int:
             include_roster=False if args.no_roster else None,
         )
     except Cancelled:
+        log.warning("cli run cancelled", step="cli_done", status="cancelled")
         print("cancelled", file=sys.stderr)
         return 130
     except (ReportError, GitHubError, ConfigError) as exc:
+        log.error("cli run failed", step="cli_done", status="failed", error=str(exc))
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
@@ -264,12 +308,23 @@ async def run(args: argparse.Namespace) -> int:
         path = Path(args.out)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(output)
+        log.info("output written", step="cli_output", path=str(path), bytes=len(output))
         print(f"wrote {path} ({len(output)} bytes)", file=sys.stderr)
     else:
+        log.debug("output written to stdout", step="cli_output", bytes=len(output))
         print(output)
 
     if not collected.rows:
         print("warning: no usage rows returned for this range", file=sys.stderr)
+    log.info(
+        "cli run finished",
+        step="cli_done",
+        status="ok",
+        rows=len(collected.rows),
+        mode_used=collected.mode_used,
+        warnings=len(collected.warnings),
+        seconds=round(time.perf_counter() - started, 2),
+    )
     return 0
 
 
@@ -278,9 +333,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(run(args))
     except ConfigError as exc:
+        log.error("invalid configuration", step="cli_done", status="config_error", error=str(exc))
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        log.warning("interrupted by the user", step="cli_done", status="interrupted")
         print("interrupted", file=sys.stderr)
         return 130
 

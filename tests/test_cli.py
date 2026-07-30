@@ -182,3 +182,42 @@ def test_users_csv_output(patched_roster, capsys):
 def test_no_roster_flag_skips_the_licence_export(patched_roster, capsys):
     assert cli.main([*BASE_ARGS, "--no-roster"]) == 0
     assert patched_roster.created == 1
+
+
+# ---------------------------------------------------------------------- logs
+
+
+def test_log_file_records_every_step(patched, tmp_path, capsys):
+    target = tmp_path / "run.log"
+    assert cli.main([*BASE_ARGS, "--log-file", str(target)]) == 0
+    capsys.readouterr()
+
+    text = target.read_text()
+    assert "cli run starting" in text
+    assert "creating export" in text
+    assert "export parsed" in text
+    assert "aggregated rows" in text
+    assert "cli run finished" in text
+
+
+def test_log_level_controls_verbosity(patched, tmp_path, capsys):
+    target = tmp_path / "quiet.log"
+    assert cli.main([*BASE_ARGS, "--log-file", str(target), "--log-level", "WARNING"]) == 0
+    capsys.readouterr()
+    # A clean run logs nothing at WARNING, so the file may not even be created.
+    assert "cli run starting" not in (target.read_text() if target.exists() else "")
+
+
+def test_no_log_file_writes_nothing(patched, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
+    assert cli.main([*BASE_ARGS, "--no-log-file"]) == 0
+    capsys.readouterr()
+    assert not (tmp_path / "logs" / "app.log").exists()
+
+
+def test_the_token_is_never_written_to_the_log(patched, tmp_path, capsys):
+    target = tmp_path / "secret.log"
+    secret = "ghp_abcdefghijklmnopqrstuvwxyz012345"
+    assert cli.main([*BASE_ARGS, "--log-file", str(target), "--token", secret]) == 0
+    capsys.readouterr()
+    assert secret not in target.read_text()

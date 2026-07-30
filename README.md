@@ -208,6 +208,9 @@ Same setup as above, then call the venv's Python directly — no activation need
 # just the wasted licences, as CSV for reclaim
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
   --users --status licensed_idle --format csv --out out/idle-licences.csv
+
+# the same run with every HTTP call recorded in a log file
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --log-file out/logs/run.log --log-level DEBUG
 ```
 
 The same commands on Windows — everything after the interpreter is identical; only line
@@ -295,6 +298,53 @@ All optional except the token; see `.env.example`.
 | `CONSUMED_LICENSES` | `true` | Read consumed licences for the SAML NameID |
 | `SCIM_LOOKUP` | `true` | Read EMU SCIM users to resolve SCIM IDs (no-op on non-EMU) |
 | `LEDGER_ENABLED` | `true` | Persist the identity ledger in `out/identity/` |
+| `LOG_ENABLED` | `true` | Write the detailed step log to disk |
+| `LOG_DIR` | `out/logs` | Where log files go (relative paths resolve from the repo root) |
+| `LOG_FILE` | `app.log` | Name of the shared log file inside `LOG_DIR` |
+| `LOG_LEVEL` | `INFO` | Lowest level that is logged at all (`DEBUG` adds every HTTP call) |
+| `LOG_FILE_LEVEL` | `DEBUG` | Lowest level the file handler keeps |
+| `LOG_JOB_FILES` | `true` | Also write one log file per job under `out/logs/jobs/` |
+| `LOG_JOB_KEEP` | `50` | How many per-job log files to keep before pruning the oldest (`0` disables pruning) |
+| `LOG_CONSOLE` / `LOG_CONSOLE_LEVEL` | `false` / `WARNING` | Mirror the log to stderr |
+| `LOG_JSON` | `false` | Emit JSON lines instead of text |
+| `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `5000000` / `5` | Rotation size and how many old files to keep |
+
+## Logs
+
+Every step is written to a log file: each HTTP request and response with its status and duration,
+each export create/reuse/poll/download/parse, cache hits, rate limit pauses and retries, each
+roster source, the aggregation, and the job lifecycle.
+
+```
+out/logs/app.log            everything from this process, rotated by size
+out/logs/jobs/<job_id>.log  just the steps of one run
+```
+
+A line looks like this:
+
+```
+2026-07-30 13:30:19.412 INFO    app.reports      job=f6bed808efe2 export parsed | label=2026-07-01 report_id=8986495a rows=1240 columns=9
+```
+
+Tokens and pre-signed download signatures are scrubbed before anything is written — including inside
+tracebacks, which are rendered late — so a log file is safe to attach to a support thread.
+
+Both files rotate at `LOG_MAX_BYTES`, and the oldest per-job logs are pruned once there are more
+than `LOG_JOB_KEEP` of them.
+
+From the UI, **Download full step log** under the activity log gets the file for that run. From the
+CLI:
+
+```bash
+# default location, plus a one-line pointer on stderr
+python -m app.cli -e ACME -s 2026-07-01
+
+# somewhere specific, with every HTTP call
+python -m app.cli -e ACME -s 2026-07-01 --log-file ./run.log --log-level DEBUG
+
+# no file at all
+python -m app.cli -e ACME -s 2026-07-01 --no-log-file
+```
 
 ## HTTP API
 
@@ -312,6 +362,9 @@ The UI is a thin client over these endpoints, so you can script against them too
 | `GET` | `/api/jobs/{id}/result` | Aggregated result (`group_by`, `filter_<column>`) |
 | `GET` | `/api/jobs/{id}/users` | Licence roster joined onto usage (`status=licensed_idle,…`) |
 | `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true` for unaggregated rows, `view=users` for the roster |
+| `GET` | `/api/jobs/{id}/log` | The detailed step log for one run (`lines=N` to tail, `download=true` to save) |
+| `GET` | `/api/logs` | List the log files on disk |
+| `GET` | `/api/logs/tail?lines=N` | Tail the shared log |
 
 ```bash
 curl -s -X POST localhost:8000/api/jobs -H 'Content-Type: application/json' \
@@ -332,6 +385,7 @@ unexpected schema is visible rather than silently dropped.
 ```
 app/
   config.py         settings, date validation
+  logging_setup.py  step logging to file, redaction, per-job routing
   ratelimit.py      pacing, primary/secondary limits, backoff
   github_client.py  async HTTP client, retries, artifact downloads
   reports.py        create/reuse/poll/download/parse + disk cache
@@ -342,7 +396,7 @@ app/
   cli.py            headless entry point
   static/           the UI (no build step, no dependencies)
 tests/              pytest suite against a mocked GitHub API
-out/                results, cache and job snapshots (gitignored)
+out/                results, cache, logs and job snapshots (gitignored)
 ```
 
 ## Tests
@@ -370,6 +424,7 @@ no token needed.
 | No rows returned | No AI credit usage in that window, or the range predates AI credit billing. |
 | "Falling back to per-day exports" | Expected — the range export had no usable per-row date. |
 | Run feels slow | That's the rate limiter pacing export creation. Raise `MAX_CONCURRENCY`, or keep `REUSE_EXISTING`/`CACHE_ENABLED` on for repeat runs. |
+| Something failed and the UI message isn't enough | Read `out/logs/jobs/<job_id>.log` (or **Download full step log**) — it has every request, status, duration and retry for that run. |
 
 ### Windows specifics
 

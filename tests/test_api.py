@@ -271,6 +271,77 @@ def test_job_result_survives_a_store_reset(client):
     assert reloaded.json()["totals"]["rows"] == 5
 
 
+# --------------------------------------------------------------------- logs
+
+
+def test_job_writes_a_detailed_step_log(client, isolated_logs):
+    job = start(client)
+    snap = wait_for(client, job["id"])
+    assert snap["status"] == "completed"
+
+    path = isolated_logs / "jobs" / f"{job['id']}.log"
+    assert path.exists(), f"no per-job log at {path}"
+    text = path.read_text()
+    assert "job started" in text
+    assert "collection starting" in text
+    assert "creating export" in text
+    assert "export parsed" in text
+    assert "job finished" in text
+    assert f"job={job['id']}" in text
+
+
+def test_job_log_endpoint_serves_the_file(client):
+    job = start(client)
+    wait_for(client, job["id"])
+
+    response = client.get(f"/api/jobs/{job['id']}/log")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "collection starting" in response.text
+
+    tail = client.get(f"/api/jobs/{job['id']}/log?lines=5")
+    assert len(tail.text.splitlines()) == 5
+
+    download = client.get(f"/api/jobs/{job['id']}/log?download=true")
+    assert f'filename="job-{job["id"]}.log"' in download.headers["content-disposition"]
+
+
+def test_job_log_endpoint_404s_for_an_unknown_job(client):
+    assert client.get("/api/jobs/deadbeef/log").status_code == 404
+
+
+def test_job_snapshot_points_at_its_log_file(client, isolated_logs):
+    job = start(client)
+    snap = wait_for(client, job["id"])
+    assert snap["log_file"] == str(isolated_logs / "jobs" / f"{job['id']}.log")
+
+
+def test_logs_endpoints_list_and_tail(client, isolated_logs):
+    job = start(client)
+    wait_for(client, job["id"])
+
+    listing = client.get("/api/logs").json()
+    assert listing["log_file"] == str(isolated_logs / "app.log")
+    names = {item["name"] for item in listing["files"]}
+    assert "app.log" in names
+
+    tail = client.get("/api/logs/tail?lines=10")
+    assert tail.status_code == 200
+    assert tail.text.strip()
+
+
+def test_the_token_is_never_written_to_the_log(client, isolated_logs):
+    job = start(client, token="ghp_abcdefghijklmnopqrstuvwxyz012345")
+    wait_for(client, job["id"])
+
+    for path in isolated_logs.rglob("*.log"):
+        assert "ghp_abcdefghijklmnopqrstuvwxyz012345" not in path.read_text()
+
+
+def test_health_reports_the_log_file(client, isolated_logs):
+    assert client.get("/api/health").json()["log_file"] == str(isolated_logs / "app.log")
+
+
 # ------------------------------------------------------------- licence roster
 
 

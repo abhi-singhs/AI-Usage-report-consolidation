@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "out"
 CACHE_DIR = OUT_DIR / "cache"
 IDENTITY_DIR = OUT_DIR / "identity"
+LOGS_DIR = OUT_DIR / "logs"
 
 load_dotenv(ROOT / ".env")
 
@@ -182,3 +183,4 @@ def ensure_dirs() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     IDENTITY_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)

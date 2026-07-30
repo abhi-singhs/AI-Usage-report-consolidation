@@ -20,6 +20,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
+from .logging_setup import get_logger
+
+log = get_logger(__name__)
+
 
 @dataclass
 class RateLimitState:
@@ -128,6 +132,13 @@ class RateLimiter:
                     return
                 self.state.waits += 1
 
+            log.debug(
+                "pacing wait",
+                step="pace",
+                kind=kind,
+                seconds=round(delay, 3),
+                waits=self.state.waits,
+            )
             await self.sleep(min(delay, self.max_sleep))
 
     async def pause(self, seconds: float, reason: str) -> None:
@@ -141,11 +152,19 @@ class RateLimiter:
             self.state.paused_until = self._resume_at
             self.state.pause_reason = reason
         self._emit("rate_limit_pause", seconds=round(seconds, 1), reason=reason)
+        log.warning(
+            "rate limit pause",
+            step="rate_limit_pause",
+            seconds=round(seconds, 1),
+            reason=reason,
+            remaining=self.state.remaining,
+        )
         await self.sleep(seconds)
         async with self._lock:
             if self.clock() >= self._resume_at:
                 self.state.paused_until = None
                 self.state.pause_reason = None
+                log.info("rate limit resumed", step="rate_limit_resume", reason=reason)
 
     # -- response handling --------------------------------------------
 
@@ -169,12 +188,28 @@ class RateLimiter:
         if resource:
             self.state.resource = resource
 
+        if remaining is not None:
+            log.debug(
+                "rate limit budget",
+                step="rate_limit_observe",
+                resource=self.state.resource,
+                remaining=remaining,
+                limit=self.state.limit,
+                used=self.state.used,
+            )
+
     async def guard_budget(self) -> None:
         """Pause until the window resets when the remaining budget is low."""
         remaining = self.state.remaining
         reset_at = self.state.reset_at
         if remaining is None or remaining > self.rate_limit_floor:
             return
+        log.warning(
+            "rate limit budget below the floor",
+            step="rate_limit_guard",
+            remaining=remaining,
+            floor=self.rate_limit_floor,
+        )
         if not reset_at:
             await self.pause(self.base_backoff, "rate limit budget low")
             return
@@ -212,6 +247,14 @@ class RateLimiter:
         delay = self.backoff_delay(attempt)
         self.state.retries += 1
         self._emit("retry", attempt=attempt, seconds=round(delay, 1), reason=reason)
+        log.warning(
+            "backing off before retry",
+            step="backoff",
+            attempt=attempt,
+            seconds=round(delay, 1),
+            reason=reason,
+            retries=self.state.retries,
+        )
         await self.sleep(delay)
 
     def snapshot(self) -> dict[str, Any]:

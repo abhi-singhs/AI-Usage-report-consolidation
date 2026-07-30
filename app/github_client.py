@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Callable, Mapping
 
 import httpx
 
 from .config import API_VERSION, Settings
+from .logging_setup import get_logger
 from .ratelimit import RateLimiter
 
 RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+
+log = get_logger(__name__)
 
 
 class GitHubError(RuntimeError):
@@ -114,17 +118,57 @@ class GitHubClient:
         while True:
             attempt += 1
             await self.limiter.acquire(kind=kind)
+            log.debug(
+                "http request",
+                step="http_request",
+                method=method,
+                url=url,
+                kind=kind,
+                attempt=attempt,
+                params=dict(params) if params else None,
+            )
+            started = time.perf_counter()
             try:
                 response = await self._client.request(
                     method, url, json=json, params=params, headers=self._headers()
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
+                elapsed = round((time.perf_counter() - started) * 1000, 1)
                 if attempt > self.settings.max_retries:
+                    log.error(
+                        "http request gave up after a network error",
+                        step="http_error",
+                        method=method,
+                        url=url,
+                        attempt=attempt,
+                        ms=elapsed,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
                     raise GitHubError(f"Network error for {url}: {exc}", url=url) from exc
+                log.warning(
+                    "http network error, retrying",
+                    step="http_retry",
+                    method=method,
+                    url=url,
+                    attempt=attempt,
+                    ms=elapsed,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
                 await self.limiter.backoff(attempt, f"network error: {type(exc).__name__}")
                 continue
 
+            elapsed = round((time.perf_counter() - started) * 1000, 1)
             self.limiter.observe(response.headers)
+            log.debug(
+                "http response",
+                step="http_response",
+                method=method,
+                url=url,
+                status=response.status_code,
+                ms=elapsed,
+                bytes=len(response.content),
+                rate_limit_remaining=self.limiter.state.remaining,
+            )
 
             if response.status_code < 400:
                 await self.limiter.guard_budget()
@@ -139,19 +183,53 @@ class GitHubClient:
 
             if is_rate_limited:
                 if attempt > self.settings.max_retries:
+                    log.error(
+                        "http rate limited, retry budget exhausted",
+                        step="http_error",
+                        method=method,
+                        url=url,
+                        status=response.status_code,
+                        attempt=attempt,
+                    )
                     raise GitHubError(
                         _friendly(response.status_code, url, body),
                         status=response.status_code,
                         url=url,
                     )
                 delay = retry_after if retry_after is not None else self.limiter.backoff_delay(attempt)
+                log.warning(
+                    "http rate limited, pausing",
+                    step="http_rate_limited",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    attempt=attempt,
+                    seconds=round(delay, 1),
+                )
                 await self.limiter.pause(delay, "secondary rate limit")
                 continue
 
             if response.status_code in RETRY_STATUS and attempt <= self.settings.max_retries:
+                log.warning(
+                    "http error, retrying",
+                    step="http_retry",
+                    method=method,
+                    url=url,
+                    status=response.status_code,
+                    attempt=attempt,
+                )
                 await self.limiter.backoff(attempt, f"HTTP {response.status_code}")
                 continue
 
+            log.error(
+                "http request failed",
+                step="http_error",
+                method=method,
+                url=url,
+                status=response.status_code,
+                attempt=attempt,
+                body=body[:400],
+            )
             raise GitHubError(
                 _friendly(response.status_code, url, body),
                 status=response.status_code,
@@ -181,25 +259,77 @@ class GitHubClient:
             attempt += 1
             await self.limiter.acquire(kind="download")
             headers = self._headers() if used_auth else {"User-Agent": "ai-credit-usage-report/1.0"}
+            log.debug(
+                "artifact download",
+                step="download_request",
+                url=url,
+                attempt=attempt,
+                authenticated=used_auth,
+            )
+            started = time.perf_counter()
             try:
                 response = await self._client.get(url, headers=headers)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt > self.settings.max_retries:
+                    log.error(
+                        "artifact download gave up",
+                        step="download_error",
+                        url=url,
+                        attempt=attempt,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
                     raise GitHubError(f"Download failed for {url}: {exc}", url=url) from exc
+                log.warning(
+                    "artifact download network error, retrying",
+                    step="download_retry",
+                    url=url,
+                    attempt=attempt,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
                 await self.limiter.backoff(attempt, f"download error: {type(exc).__name__}")
                 continue
 
+            elapsed = round((time.perf_counter() - started) * 1000, 1)
             if response.status_code < 400:
+                log.info(
+                    "artifact downloaded",
+                    step="download_ok",
+                    url=url,
+                    status=response.status_code,
+                    bytes=len(response.content),
+                    ms=elapsed,
+                    authenticated=used_auth,
+                )
                 return response.content
 
             if response.status_code in (401, 403) and not used_auth:
+                log.debug(
+                    "artifact download rejected anonymously, retrying with auth",
+                    step="download_retry",
+                    url=url,
+                    status=response.status_code,
+                )
                 used_auth = True
                 continue
 
             if response.status_code in RETRY_STATUS and attempt <= self.settings.max_retries:
+                log.warning(
+                    "artifact download error, retrying",
+                    step="download_retry",
+                    url=url,
+                    status=response.status_code,
+                    attempt=attempt,
+                )
                 await self.limiter.backoff(attempt, f"download HTTP {response.status_code}")
                 continue
 
+            log.error(
+                "artifact download failed",
+                step="download_error",
+                url=url,
+                status=response.status_code,
+                attempt=attempt,
+            )
             raise GitHubError(
                 _friendly(response.status_code, url, response.text),
                 status=response.status_code,
@@ -210,14 +340,22 @@ class GitHubClient:
 async def check_token(settings: Settings) -> dict[str, Any]:
     """Validate the token and report the core rate limit budget."""
     if not settings.token:
+        log.warning("token check skipped", step="token_check", reason="no token configured")
         return {"ok": False, "reason": "no token configured"}
     limiter = RateLimiter(max_concurrency=1, request_min_interval=0.0, create_min_interval=0.0)
     async with GitHubClient(settings, limiter) as client:
         try:
             data = await client.get_json("/rate_limit")
         except GitHubError as exc:
+            log.error("token check failed", step="token_check", status=exc.status, error=str(exc))
             return {"ok": False, "reason": str(exc), "status": exc.status}
         core = (data.get("resources") or {}).get("core", {})
+        log.info(
+            "token check ok",
+            step="token_check",
+            limit=core.get("limit"),
+            remaining=core.get("remaining"),
+        )
         return {
             "ok": True,
             "limit": core.get("limit"),

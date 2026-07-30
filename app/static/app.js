@@ -164,6 +164,7 @@ async function runJob(event) {
   state.users = null;
   $('progress-card').hidden = false;
   $('log').innerHTML = '';
+  $('dl-log').hidden = true;
   $('daygrid').hidden = true;
   $('daygrid').innerHTML = '';
   // A new job has its own schema and values, so drop the previous view.
@@ -268,6 +269,13 @@ function render(job) {
   $('rl-retries').textContent = rl.retries ? `${rl.retries} retries` : '';
 
   if (Array.isArray(job.log) && $('log').childElementCount === 0) job.log.forEach(appendLog);
+
+  if (job.id) {
+    const link = $('dl-log');
+    link.href = `/api/jobs/${job.id}/log?download=true`;
+    link.title = job.log_file ? `Written to ${job.log_file}` : '';
+    link.hidden = false;
+  }
 
   const days = job.days || {};
   const keys = Object.keys(days).sort();

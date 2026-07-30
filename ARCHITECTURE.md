@@ -24,10 +24,11 @@ deprovisioning.
 4. [Part 3 — identity resolution](#part-3--identity-resolution)
 5. [Part 4 — consolidation](#part-4--consolidation)
 6. [Outputs](#outputs)
-7. [On-disk state](#on-disk-state)
-8. [Failure modes](#failure-modes)
-9. [Limits and deliberate tradeoffs](#limits-and-deliberate-tradeoffs)
-10. [Token permissions](#token-permissions)
+7. [Logging](#logging)
+8. [On-disk state](#on-disk-state)
+9. [Failure modes](#failure-modes)
+10. [Limits and deliberate tradeoffs](#limits-and-deliberate-tradeoffs)
+11. [Token permissions](#token-permissions)
 
 ---
 
@@ -36,6 +37,7 @@ deprovisioning.
 ```
 app/
   config.py        Settings (env + per-request overrides), date validation, paths
+  logging_setup.py Step logging to file: redaction, per-job routing, timing
   ratelimit.py     Shared pacing, primary + secondary rate limit handling, backoff
   github_client.py Async HTTP with retries; artifact download
   reports.py       The usage report export dance: create -> poll -> download -> parse
@@ -52,7 +54,7 @@ app/
 The dependency direction is one-way: `main`/`cli` → `jobs` → `engine` → {`reports`, `roster`} →
 {`github_client`, `identity`} → `ratelimit`/`config`. `aggregate` is a leaf that everything reads
 from and nothing in it reaches back out — which is why `roster.py` imports from `aggregate.py` and
-never the reverse.
+never the reverse. `logging_setup` sits below everything and imports only `config`.
 
 ```mermaid
 flowchart TD
@@ -476,6 +478,55 @@ matches SCIM IDs and former logins.
 
 ---
 
+## Logging
+
+`logging_setup.py` gives every module a `StepLogger` — a thin wrapper over `logging.Logger` that
+takes structured fields and renders them as `key=value`, plus a `timed()` context manager that logs
+a step's start, finish and elapsed milliseconds:
+
+```python
+log = get_logger(__name__)
+
+with log.timed("fetch_export", label=label, range=f"{start}..{end}") as done:
+    ...
+    done["rows"] = len(rows)          # merged into the finish record
+```
+
+Three design points are worth stating, because each of them was a bug waiting to happen:
+
+**Filters live on handlers, not on the logger.** A filter attached to the `app` logger is not
+applied to records that merely *propagate* up from `app.engine`; only handler filters see every
+record. Both the context filter (which stamps the job id) and the redaction filter are therefore
+attached per handler.
+
+**The message is positional-only.** Event payloads carry keys like `message` and `date`, and
+`log.debug("event", **payload)` would otherwise collide with the method's own parameter. Declaring
+`def debug(self, message: str, /, **fields)` makes any field name safe.
+
+**Job routing rides on `contextvars`.** `job_logging(job_id)` binds the id for the duration of a
+run; `asyncio.create_task` and `asyncio.gather` copy the current context, so every coroutine in the
+per-day fan-out inherits it without the id being threaded through `engine` → `reports` →
+`github_client`. A `JobFileRouter` handler reads the stamped id off each record and writes it to
+that job's file.
+
+Redaction is not optional: token shapes (`ghp_…`, `github_pat_…`), `Authorization` headers and the
+signature parameters on pre-signed artifact URLs are replaced with `***` before a record reaches any
+handler — and again in `formatException`, because a traceback is rendered *after* every filter has
+run and an exception message routinely carries the URL that failed. The UI promises the pasted token
+is "never written to disk or logged", and this is what keeps that true.
+
+```mermaid
+flowchart LR
+    MOD[app.engine / app.reports / ...] --> LOGGER[logging.Logger 'app']
+    LOGGER --> FH[RotatingFileHandler<br/>out/logs/app.log]
+    LOGGER --> ROUTER[JobFileRouter]
+    LOGGER -.LOG_CONSOLE.-> CON[stderr]
+    ROUTER --> JF[out/logs/jobs/id.log]
+    CTX[(contextvar<br/>current job)] --> ROUTER
+```
+
+---
+
 ## On-disk state
 
 | Path | Contents | Notes |
@@ -484,6 +535,8 @@ matches SCIM IDs and former logins.
 | `out/jobs/<id>.json` | Job snapshot, rows, serialised roster | Lets a finished job survive a restart |
 | `out/identity/ledger-<slug>.json` | The identity ledger | Grows over time; self-heals duplicates on load |
 | `out/identity/seats-<slug>-<date>.json` | Raw seat snapshot per run | Makes past months reconstructable |
+| `out/logs/app.log` | Every step from this process | Rotated at `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` kept |
+| `out/logs/jobs/<job_id>.log` | Every step of one run | Rotated too; the oldest are pruned past `LOG_JOB_KEEP` |
 
 `out/` is gitignored. **The ledger contains personal data** — names, emails, SAML NameIDs — so treat
 it with the same care as any HR-adjacent export.
@@ -505,7 +558,8 @@ The roster degrades one source at a time rather than all-or-nothing:
 | A day fails in per-day mode | That day is recorded as failed; the rest of the run continues |
 
 Every one of these appears in the job's warnings and activity log, so a partial roster is never
-silently presented as a complete one.
+silently presented as a complete one. The full detail — which request failed, with what status,
+after how many retries — is in `out/logs/jobs/<job_id>.log`.
 
 ---
 

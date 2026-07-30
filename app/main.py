@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -17,19 +18,66 @@ from . import aggregate as agg
 from . import jobs as jobstore
 from .config import ConfigError, Settings, ensure_dirs, today_utc
 from .github_client import GitHubClient, GitHubError, check_token
+from .logging_setup import (
+    configure_logging,
+    get_logger,
+    job_log_path,
+    log_files,
+    log_path,
+    read_job_log,
+)
 from .ratelimit import RateLimiter
 from .reports import list_exports
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+log = get_logger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_dirs()
-    yield
+    target = configure_logging()
+    log.info(
+        "service starting",
+        step="startup",
+        log_file=str(target) if target else "disabled",
+        api_url=base_settings().api_url,
+    )
+    try:
+        yield
+    finally:
+        log.info("service stopping", step="shutdown")
 
 
 app = FastAPI(title="AI Credit Usage Reports", version="1.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _log_requests(request: Request, call_next):
+    """One line per HTTP request, with its status and duration."""
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        log.exception(
+            "request failed",
+            step="http",
+            method=request.method,
+            path=request.url.path,
+            error=f"{type(exc).__name__}: {exc}",
+            ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+        raise
+    log.info(
+        "request",
+        step="http",
+        method=request.method,
+        path=request.url.path,
+        status=response.status_code,
+        ms=round((time.perf_counter() - started) * 1000, 1),
+    )
+    return response
 
 
 def base_settings() -> Settings:
@@ -68,11 +116,13 @@ class JobRequest(BaseModel):
 
 @app.exception_handler(ConfigError)
 async def _config_error(_: Request, exc: ConfigError) -> JSONResponse:
+    log.warning("invalid configuration", step="error", error=str(exc))
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
 @app.exception_handler(GitHubError)
 async def _github_error(_: Request, exc: GitHubError) -> JSONResponse:
+    log.error("GitHub API error", step="error", status=exc.status, error=str(exc), url=exc.url)
     return JSONResponse(status_code=exc.status or 502, content={"detail": str(exc)})
 
 
@@ -98,7 +148,32 @@ async def health() -> dict[str, Any]:
             "include_roster": settings.include_roster,
             "poll_timeout": settings.poll_timeout,
         },
+        "log_file": str(log_path()),
     }
+
+
+# --------------------------------------------------------------------------
+# logs
+# --------------------------------------------------------------------------
+
+
+@app.get("/api/logs")
+async def logs() -> dict[str, Any]:
+    """The log files on disk, newest first."""
+    return {"log_file": str(log_path()), "files": log_files()}
+
+
+@app.get("/api/logs/tail")
+async def logs_tail(lines: int = Query(default=200, ge=1, le=5000)) -> Response:
+    """The tail of the shared application log, as plain text."""
+    path = log_path()
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"No log file at {path}")
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not read {path}: {exc}") from exc
+    return Response(content="\n".join(text.splitlines()[-lines:]), media_type="text/plain")
 
 
 @app.get("/api/exports")
@@ -163,6 +238,26 @@ async def get_job(job_id: str) -> dict[str, Any]:
 async def cancel(job_id: str) -> dict[str, Any]:
     _job_or_404(job_id)
     return {"cancelled": jobstore.cancel_job(job_id)}
+
+
+@app.get("/api/jobs/{job_id}/log")
+async def job_log(
+    job_id: str,
+    lines: int | None = Query(default=None, ge=1, le=100000),
+    download: bool = False,
+) -> Response:
+    """The detailed step log for one job, as plain text."""
+    _job_or_404(job_id)
+    text = read_job_log(job_id, limit=lines)
+    if not text:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No log file for job {job_id} (looked in {job_log_path(job_id)})",
+        )
+    headers = (
+        {"Content-Disposition": f'attachment; filename="job-{job_id}.log"'} if download else {}
+    )
+    return Response(content=text, media_type="text/plain", headers=headers)
 
 
 @app.get("/api/jobs/{job_id}/events")
@@ -290,8 +385,6 @@ async def download(
 
 
 def _csv_response(body: str, filename: str):
-    from fastapi.responses import Response
-
     return Response(
         content=body,
         media_type="text/csv",
