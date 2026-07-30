@@ -13,10 +13,22 @@ from typing import Any
 from . import aggregate as agg
 from .config import OUT_DIR, Settings, day_count, ensure_dirs, validate_enterprise, validate_range
 from .engine import Cancelled, CollectResult, collect
+from .logging_setup import close_job_log, get_logger, job_log_path, job_logging
 from .roster import Roster
 
 JOBS_DIR = OUT_DIR / "jobs"
 MAX_LOG = 500
+
+log = get_logger(__name__)
+
+# Activity-log levels as used by the UI, mapped onto the file logger.
+_LOG_LEVELS = {
+    "debug": log.debug,
+    "info": log.info,
+    "warn": log.warning,
+    "warning": log.warning,
+    "error": log.error,
+}
 
 
 @dataclass
@@ -39,6 +51,7 @@ class Job:
     log: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_LOG))
     days: dict[str, str] = field(default_factory=dict)
     roster: dict[str, Any] | None = None
+    log_path: str | None = None
 
     result: CollectResult | None = field(default=None, repr=False)
     schema: agg.Schema | None = field(default=None, repr=False)
@@ -80,6 +93,7 @@ class Job:
             "row_count": len(self.result.rows) if self.result else 0,
             "schema": self.schema.as_dict() if self.schema else None,
             "log": list(self.log),
+            "log_file": self.log_path,
         }
 
     def publish(self, event: dict[str, Any]) -> None:
@@ -93,6 +107,7 @@ class Job:
         entry = {"t": time.time(), "level": level, "text": text}
         self.log.append(entry)
         self.publish({"type": "log", **entry})
+        _LOG_LEVELS.get(level, log.info)(text, step="activity")
 
 
 class JobStore:
@@ -110,6 +125,7 @@ class JobStore:
         while len(self.order) > self.max_jobs:
             stale = self.order.popleft()
             self.jobs.pop(stale, None)
+            close_job_log(stale)
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -144,8 +160,22 @@ class JobStore:
                     }
                 )
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            log.error(
+                "job result could not be persisted",
+                step="job_save",
+                job=job.id,
+                path=str(self._path(job.id)),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        log.info(
+            "job result persisted",
+            step="job_save",
+            job=job.id,
+            path=str(self._path(job.id)),
+            rows=len(job.result.rows),
+        )
 
     def _load(self, job_id: str) -> Job | None:
         path = self._path(job_id)
@@ -153,7 +183,14 @@ class JobStore:
             return None
         try:
             payload = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning(
+                "persisted job could not be read",
+                step="job_load",
+                job=job_id,
+                path=str(path),
+                error=f"{type(exc).__name__}: {exc}",
+            )
             return None
         snap = payload.get("snapshot", {})
         job = Job(id=job_id, params=snap.get("params", {}))
@@ -166,6 +203,7 @@ class JobStore:
         job.mode_used = snap.get("mode_used")
         job.days = snap.get("days", {})
         job.roster = snap.get("roster")
+        job.log_path = snap.get("log_file") or str(job_log_path(job_id))
         job.started_at = snap.get("started_at")
         job.finished_at = snap.get("finished_at")
         rows = payload.get("rows", [])
@@ -184,6 +222,13 @@ class JobStore:
         job.result.schema = job.schema
         self.jobs[job_id] = job
         self.order.append(job_id)
+        log.info(
+            "job restored from disk",
+            step="job_load",
+            job=job_id,
+            rows=len(rows),
+            status=job.status,
+        )
         return job
 
 
@@ -210,6 +255,13 @@ def _make_emitter(job: Job):
         label = payload.get("label") or payload.get("date") or ""
         if isinstance(payload.get("rate_limit"), dict):
             job.rate_limit = payload["rate_limit"]
+
+        # Every event reaches the log file, even the ones the UI does not render.
+        log.debug(
+            "event",
+            step=f"event:{kind}",
+            **{k: v for k, v in payload.items() if k not in ("rate_limit", "step")},
+        )
 
         if kind == "phase":
             job.phase = payload.get("phase", job.phase)
@@ -281,57 +333,83 @@ async def _run(job: Job, settings: Settings) -> None:
     emit = _make_emitter(job)
     params = job.params
 
-    try:
-        result = await collect(
-            settings,
-            params["enterprise"],
-            params["start_date"],
-            params["end_date"],
-            mode=params.get("mode", "auto"),
-            emit=emit,
-            cancel=job.cancel_event,
+    with job_logging(job.id) as job_log:
+        job.log_path = str(job_log) if job_log else None
+        log.info(
+            "job started",
+            step="job_start",
+            job=job.id,
+            enterprise=params.get("enterprise"),
+            start=params.get("start_date"),
+            end=params.get("end_date"),
+            mode=params.get("mode"),
+            days=params.get("days"),
             include_roster=params.get("include_roster"),
+            concurrency=params.get("max_concurrency"),
+            log_file=job.log_path,
         )
-        job.result = result
-        job.schema = result.schema
-        job.warnings = result.warnings
-        job.exports = result.exports
-        job.mode_used = result.mode_used
-        job.roster = result.roster.summary() if result.roster else None
-        job.status = "completed"
-        job.phase = "done"
-        job.completed = job.total or 1
-        job.total = job.total or 1
-        job.message = f"Done - {len(result.rows)} rows"
-        job.add_log("info", job.message)
-        if result.roster is not None:
-            job.add_log(
-                "info",
-                f"Licence roster: {len(result.roster.seats)} seat(s) from "
-                f"{', '.join(result.roster.sources) or 'no source'}",
+        try:
+            result = await collect(
+                settings,
+                params["enterprise"],
+                params["start_date"],
+                params["end_date"],
+                mode=params.get("mode", "auto"),
+                emit=emit,
+                cancel=job.cancel_event,
+                include_roster=params.get("include_roster"),
             )
-        STORE.save(job)
-    except Cancelled:
-        job.status = "cancelled"
-        job.phase = "cancelled"
-        job.message = "Cancelled"
-        job.add_log("warn", "Job cancelled")
-    except asyncio.CancelledError:
-        job.status = "cancelled"
-        job.phase = "cancelled"
-        job.message = "Cancelled"
-        job.add_log("warn", "Job cancelled")
-        raise
-    except Exception as exc:  # surfaced to the UI
-        job.status = "failed"
-        job.phase = "failed"
-        job.error = str(exc)
-        job.message = "Failed"
-        job.add_log("error", str(exc))
-    finally:
-        job.finished_at = time.time()
-        job.publish({"type": "progress", **job.snapshot()})
-        job.publish({"type": "done", "status": job.status})
+            job.result = result
+            job.schema = result.schema
+            job.warnings = result.warnings
+            job.exports = result.exports
+            job.mode_used = result.mode_used
+            job.roster = result.roster.summary() if result.roster else None
+            job.status = "completed"
+            job.phase = "done"
+            job.completed = job.total or 1
+            job.total = job.total or 1
+            job.message = f"Done - {len(result.rows)} rows"
+            job.add_log("info", job.message)
+            if result.roster is not None:
+                job.add_log(
+                    "info",
+                    f"Licence roster: {len(result.roster.seats)} seat(s) from "
+                    f"{', '.join(result.roster.sources) or 'no source'}",
+                )
+            STORE.save(job)
+        except Cancelled:
+            job.status = "cancelled"
+            job.phase = "cancelled"
+            job.message = "Cancelled"
+            job.add_log("warn", "Job cancelled")
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            job.phase = "cancelled"
+            job.message = "Cancelled"
+            job.add_log("warn", "Job cancelled")
+            raise
+        except Exception as exc:  # surfaced to the UI
+            job.status = "failed"
+            job.phase = "failed"
+            job.error = str(exc)
+            job.message = "Failed"
+            job.add_log("error", str(exc))
+            log.exception("job raised", step="job_error", job=job.id, error=str(exc))
+        finally:
+            job.finished_at = time.time()
+            log.info(
+                "job finished",
+                step="job_done",
+                job=job.id,
+                status=job.status,
+                rows=len(job.result.rows) if job.result else 0,
+                exports=len(job.exports),
+                warnings=len(job.warnings),
+                seconds=round(job.finished_at - (job.started_at or job.finished_at), 2),
+            )
+            job.publish({"type": "progress", **job.snapshot()})
+            job.publish({"type": "done", "status": job.status})
 
 
 def start_job(settings: Settings, params: dict[str, Any]) -> Job:
@@ -355,6 +433,7 @@ def start_job(settings: Settings, params: dict[str, Any]) -> Job:
     }
     job = STORE.create(clean)
     job.total = 1 if clean["mode"] != "per-day" else clean["days"]
+    log.info("job queued", step="job_queued", job=job.id, **clean)
     job.task = asyncio.create_task(_run(job, settings))
     return job
 
@@ -362,8 +441,10 @@ def start_job(settings: Settings, params: dict[str, Any]) -> Job:
 def cancel_job(job_id: str) -> bool:
     job = STORE.get(job_id)
     if job is None or job.status not in ("queued", "running"):
+        log.debug("cancel ignored", step="job_cancel", job=job_id, status=job.status if job else None)
         return False
     job.cancel_event.set()
+    log.warning("cancel requested", step="job_cancel", job=job_id)
     return True
 
 

@@ -16,9 +16,12 @@ from typing import Any, Callable, Iterable
 
 from .config import CACHE_DIR, REPORT_TYPE, Settings, ensure_dirs
 from .github_client import GitHubClient, GitHubError
+from .logging_setup import get_logger
 
 Row = dict[str, Any]
 EventFn = Callable[[str, dict[str, Any]], None]
+
+log = get_logger(__name__)
 
 
 class ReportError(RuntimeError):
@@ -132,14 +135,25 @@ def parse_payloads(payloads: Iterable[bytes]) -> tuple[list[Row], list[str]]:
     rows: list[Row] = []
     headers: list[str] = []
     seen: set[str] = set()
-    for payload in payloads:
-        for blob in _decompress(payload):
+    for index, payload in enumerate(payloads, start=1):
+        blobs = _decompress(payload)
+        before = len(rows)
+        for blob in blobs:
             for row in _parse_blob(blob):
                 rows.append(row)
                 for key in row:
                     if key not in seen:
                         seen.add(key)
                         headers.append(key)
+        log.debug(
+            "parsed artifact",
+            step="parse_artifact",
+            artifact=index,
+            bytes=len(payload),
+            files=len(blobs),
+            rows=len(rows) - before,
+        )
+    log.debug("parsed all artifacts", step="parse", rows=len(rows), columns=len(headers))
     return rows, headers
 
 
@@ -163,14 +177,36 @@ def cache_read(
     report_type: str = REPORT_TYPE,
 ) -> ExportResult | None:
     if not settings.cache_enabled:
+        log.debug("cache disabled", step="cache_read", range=f"{start}..{end}")
         return None
     path = CACHE_DIR / f"{_cache_key(enterprise, start, end, settings.api_url, report_type)}.json"
     if not path.exists():
+        log.debug(
+            "cache miss",
+            step="cache_read",
+            range=f"{start}..{end}",
+            report_type=report_type,
+            path=str(path),
+        )
         return None
     try:
         payload = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning(
+            "cache entry unreadable, ignoring",
+            step="cache_read",
+            path=str(path),
+            error=f"{type(exc).__name__}: {exc}",
+        )
         return None
+    log.info(
+        "cache hit",
+        step="cache_read",
+        range=f"{start}..{end}",
+        report_type=report_type,
+        rows=len(payload.get("rows", [])),
+        path=str(path),
+    )
     return ExportResult(
         rows=payload.get("rows", []),
         headers=payload.get("headers", []),
@@ -211,8 +247,22 @@ def cache_write(
                 }
             )
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        log.warning(
+            "cache write failed",
+            step="cache_write",
+            path=str(path),
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return
+    log.debug(
+        "cache written",
+        step="cache_write",
+        range=f"{start}..{end}",
+        report_type=report_type,
+        rows=len(result.rows),
+        path=str(path),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -232,7 +282,9 @@ async def list_exports(client: GitHubClient, enterprise: str) -> list[dict[str, 
         items = data
     else:
         items = []
-    return [item for item in items if isinstance(item, dict)]
+    found = [item for item in items if isinstance(item, dict)]
+    log.debug("listed exports", step="list_exports", enterprise=enterprise, exports=len(found))
+    return found
 
 
 async def find_reusable_export(
@@ -245,7 +297,13 @@ async def find_reusable_export(
     """Find an already-completed export covering exactly this type and range."""
     try:
         exports = await list_exports(client, enterprise)
-    except GitHubError:
+    except GitHubError as exc:
+        log.warning(
+            "could not list exports to reuse",
+            step="reuse_lookup",
+            range=f"{start}..{end}",
+            error=str(exc),
+        )
         return None
     matches = [
         item
@@ -257,6 +315,14 @@ async def find_reusable_export(
         and item.get("download_urls")
     ]
     matches.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    log.debug(
+        "reuse lookup",
+        step="reuse_lookup",
+        range=f"{start}..{end}",
+        report_type=report_type,
+        candidates=len(matches),
+        chosen=matches[0].get("id") if matches else None,
+    )
     return matches[0] if matches else None
 
 
@@ -275,9 +341,25 @@ async def create_export(
         "end_date": end,
         "send_email": bool(send_email),
     }
+    log.info(
+        "creating export",
+        step="create_export",
+        enterprise=enterprise,
+        range=f"{start}..{end}",
+        report_type=report_type,
+        send_email=bool(send_email),
+    )
     data = await client.post_json(_reports_path(enterprise), body)
     if not isinstance(data, dict) or not data.get("id"):
+        log.error("create export returned no id", step="create_export", response=repr(data)[:200])
         raise ReportError(f"Unexpected create-export response: {data!r}")
+    log.info(
+        "export created",
+        step="create_export",
+        report_id=data.get("id"),
+        status=data.get("status"),
+        range=f"{start}..{end}",
+    )
     return data
 
 
@@ -301,6 +383,15 @@ async def wait_for_export(
     interval = settings.poll_initial_interval
     deadline = time.monotonic() + settings.poll_timeout
     polls = 0
+    started = time.monotonic()
+
+    log.info(
+        "waiting for export",
+        step="poll_export",
+        report_id=report_id,
+        label=label or "range",
+        timeout=settings.poll_timeout,
+    )
 
     while True:
         data = await get_export(client, enterprise, report_id)
@@ -311,12 +402,46 @@ async def wait_for_export(
                 "poll",
                 {"report_id": report_id, "status": status, "polls": polls, "label": label},
             )
+        log.debug(
+            "export poll",
+            step="poll_export",
+            report_id=report_id,
+            label=label or "range",
+            status=status,
+            poll=polls,
+            waited=round(time.monotonic() - started, 1),
+        )
 
         if status == "completed":
+            log.info(
+                "export completed",
+                step="poll_export",
+                report_id=report_id,
+                label=label or "range",
+                polls=polls,
+                waited=round(time.monotonic() - started, 1),
+                files=len(data.get("download_urls") or []),
+            )
             return data
         if status == "failed":
+            log.error(
+                "export failed on GitHub's side",
+                step="poll_export",
+                report_id=report_id,
+                label=label or "range",
+                polls=polls,
+            )
             raise ReportError(f"Export {report_id} ({label or 'range'}) failed on GitHub's side")
         if time.monotonic() >= deadline:
+            log.error(
+                "export timed out",
+                step="poll_export",
+                report_id=report_id,
+                label=label or "range",
+                status=status,
+                polls=polls,
+                timeout=settings.poll_timeout,
+            )
             raise ReportError(
                 f"Export {report_id} ({label or 'range'}) still {status} after "
                 f"{int(settings.poll_timeout)}s; try a shorter range"
@@ -346,68 +471,112 @@ async def fetch_export(
                 {"label": label or f"{start}..{end}", "report_type": report_type, **payload},
             )
 
-    cached = cache_read(enterprise, start, end, settings, report_type)
-    if cached is not None:
-        notify("cache_hit", rows=len(cached.rows))
-        return cached
+    tag = label or f"{start}..{end}"
 
-    export: dict[str, Any] | None = None
-    reused = False
+    with log.timed(
+        "fetch_export",
+        label=tag,
+        enterprise=enterprise,
+        range=f"{start}..{end}",
+        report_type=report_type,
+    ) as done:
+        cached = cache_read(enterprise, start, end, settings, report_type)
+        if cached is not None:
+            notify("cache_hit", rows=len(cached.rows))
+            done["source"] = "cache"
+            done["rows"] = len(cached.rows)
+            return cached
 
-    if settings.reuse_existing:
-        export = await find_reusable_export(client, enterprise, start, end, report_type)
-        if export:
-            reused = True
-            notify("reuse", report_id=export.get("id"))
+        export: dict[str, Any] | None = None
+        reused = False
 
-    if export is None:
-        notify("create")
-        export = await create_export(
-            client,
-            enterprise,
-            start,
-            end,
-            send_email=settings.send_email,
-            report_type=report_type,
+        if settings.reuse_existing:
+            export = await find_reusable_export(client, enterprise, start, end, report_type)
+            if export:
+                reused = True
+                notify("reuse", report_id=export.get("id"))
+                log.info(
+                    "reusing an existing export",
+                    step="reuse_export",
+                    label=tag,
+                    report_id=export.get("id"),
+                )
+
+        if export is None:
+            notify("create")
+            export = await create_export(
+                client,
+                enterprise,
+                start,
+                end,
+                send_email=settings.send_email,
+                report_type=report_type,
+            )
+            notify("created", report_id=export.get("id"))
+
+        report_id = str(export.get("id"))
+        if export.get("status") != "completed" or not export.get("download_urls"):
+            export = await wait_for_export(
+                client, enterprise, report_id, settings, emit=emit, label=label
+            )
+
+        urls = [u for u in (export.get("download_urls") or []) if u]
+        if not urls:
+            notify("empty", report_id=report_id)
+            log.warning(
+                "export returned no data files",
+                step="download_export",
+                label=tag,
+                report_id=report_id,
+            )
+            result = ExportResult(
+                report_id=report_id,
+                reused=reused,
+                start_date=start,
+                end_date=end,
+                report_type=report_type,
+            )
+            cache_write(enterprise, start, end, settings, result, report_type)
+            done["source"] = "empty"
+            done["rows"] = 0
+            return result
+
+        notify("download", files=len(urls))
+        log.info(
+            "downloading export artifacts",
+            step="download_export",
+            label=tag,
+            report_id=report_id,
+            files=len(urls),
         )
-        notify("created", report_id=export.get("id"))
-
-    report_id = str(export.get("id"))
-    if export.get("status") != "completed" or not export.get("download_urls"):
-        export = await wait_for_export(
-            client, enterprise, report_id, settings, emit=emit, label=label
+        payloads = [await client.download(url) for url in urls]
+        rows, headers = parse_payloads(payloads)
+        notify("downloaded", rows=len(rows), files=len(urls))
+        log.info(
+            "export parsed",
+            step="download_export",
+            label=tag,
+            report_id=report_id,
+            files=len(urls),
+            rows=len(rows),
+            columns=len(headers),
         )
 
-    urls = [u for u in (export.get("download_urls") or []) if u]
-    if not urls:
-        notify("empty", report_id=report_id)
         result = ExportResult(
+            rows=rows,
+            headers=headers,
             report_id=report_id,
             reused=reused,
             start_date=start,
             end_date=end,
+            files=len(urls),
             report_type=report_type,
         )
         cache_write(enterprise, start, end, settings, result, report_type)
+        done["source"] = "reuse" if reused else "created"
+        done["report_id"] = report_id
+        done["rows"] = len(rows)
         return result
-
-    notify("download", files=len(urls))
-    payloads = [await client.download(url) for url in urls]
-    rows, headers = parse_payloads(payloads)
-    notify("downloaded", rows=len(rows), files=len(urls))
-
-    result = ExportResult(
-        rows=rows,
-        headers=headers,
-        report_id=report_id,
-        reused=reused,
-        start_date=start,
-        end_date=end,
-        files=len(urls),
-        report_type=report_type,
-    )
-    cache_write(enterprise, start, end, settings, result, report_type)
-    return result
 
 
 def iso(value: date | str) -> str:

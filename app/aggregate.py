@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Iterable, Mapping, Sequence
 
+from .logging_setup import get_logger
+
 Row = dict[str, Any]
+
+log = get_logger(__name__)
 
 # Candidate column names, most specific first. Compared after normalisation
 # (lowercased, non-alphanumeric stripped).
@@ -207,6 +211,7 @@ def detect_schema(rows: Sequence[Row], headers: Sequence[str] | None = None) -> 
 
     schema = Schema(headers=ordered)
     if not ordered:
+        log.debug("schema detection found no columns", step="detect_schema", rows=len(rows))
         return schema
 
     sample = rows[:500]
@@ -256,6 +261,17 @@ def detect_schema(rows: Sequence[Row], headers: Sequence[str] | None = None) -> 
     rest = [h for h in dims if h not in preferred]
     schema.dimensions = preferred + rest
     schema.user_column = _pick(schema.dimensions, USER_CANDIDATES) or _pick(ordered, USER_CANDIDATES)
+    log.debug(
+        "schema detected",
+        step="detect_schema",
+        rows=len(rows),
+        columns=len(ordered),
+        date_column=schema.date_column,
+        credit_column=schema.credit_column,
+        user_column=schema.user_column,
+        measures=len(schema.measures),
+        dimensions=len(schema.dimensions),
+    )
     return schema
 
 
@@ -377,7 +393,7 @@ def aggregate(
         for key, bucket in sorted(breakdown.items())
     ]
 
-    return {
+    result = {
         "schema": schema.as_dict(),
         "group_by": group_by,
         "days": days,
@@ -388,6 +404,19 @@ def aggregate(
         "filtered_out": len(rows) - len(filtered),
         "undated_rows": undated,
     }
+    log.info(
+        "aggregated rows",
+        step="aggregate",
+        rows_in=len(rows),
+        rows_kept=len(filtered),
+        filtered_out=len(rows) - len(filtered),
+        undated=undated,
+        days=len(days),
+        groups=len(groups),
+        group_by=",".join(group_by) or None,
+        credits=result["totals"].get("credits"),
+    )
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -577,18 +606,28 @@ def user_report(
     idle = [e for e in entries if e["status"] == USER_STATUS_LICENSED_IDLE]
     unlicensed = [e for e in entries if e["status"] == USER_STATUS_USAGE_UNLICENSED]
 
+    totals = {
+        "users": len(entries),
+        "licensed": licensed_total,
+        "licensed_active": licensed_total - len(idle),
+        "licensed_idle": len(idle),
+        "usage_unlicensed": len(unlicensed),
+        "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
+        "credits": round(sum(e["credits"] for e in entries), 6),
+    }
+    log.info(
+        "per-user report built",
+        step="user_report",
+        rows_in=len(rows),
+        rows_kept=len(filtered),
+        seats=len(seats),
+        **totals,
+    )
+
     return {
         "users": entries,
         "roster": roster.summary() if roster is not None else None,
-        "totals": {
-            "users": len(entries),
-            "licensed": licensed_total,
-            "licensed_active": licensed_total - len(idle),
-            "licensed_idle": len(idle),
-            "usage_unlicensed": len(unlicensed),
-            "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
-            "credits": round(sum(e["credits"] for e in entries), 6),
-        },
+        "totals": totals,
     }
 
 

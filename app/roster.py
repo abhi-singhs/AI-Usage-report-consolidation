@@ -28,9 +28,12 @@ from . import identity as ident
 from .aggregate import norm, to_date, to_number
 from .config import IDENTITY_DIR, LICENSE_REPORT_TYPE, Settings, today_utc
 from .github_client import GitHubClient, GitHubError
+from .logging_setup import get_logger
 from .reports import ReportError, fetch_export
 
 EventFn = Callable[[str, dict[str, Any]], None]
+
+log = get_logger(__name__)
 
 PER_PAGE = 100
 MAX_PAGES = 200
@@ -251,6 +254,14 @@ async def _paginate(
         data = await client.get_json(path, params={"per_page": per_page, "page": page})
         batch = extract(data)
         items.extend(batch)
+        log.debug(
+            "page fetched",
+            step="paginate",
+            path=path,
+            page=page,
+            items=len(batch),
+            total=len(items),
+        )
         if len(batch) < per_page:
             break
     return items
@@ -419,8 +430,15 @@ def _write_snapshot(
                 default=str,
             )
         )
-    except OSError:
+    except OSError as exc:
+        log.warning(
+            "seat snapshot could not be written",
+            step="seat_snapshot",
+            path=str(target),
+            error=f"{type(exc).__name__}: {exc}",
+        )
         return None
+    log.debug("seat snapshot written", step="seat_snapshot", path=str(target), seats=len(seats))
     return str(target)
 
 
@@ -442,6 +460,23 @@ async def build_roster(
     roster = Roster(enterprise=enterprise, start_date=start, end_date=end)
     if settings.ledger_enabled:
         roster.ledger = ident.Ledger.load(enterprise)
+        log.debug(
+            "identity ledger loaded",
+            step="ledger_load",
+            enterprise=enterprise,
+            identities=len(roster.ledger),
+        )
+
+    log.info(
+        "roster build starting",
+        step="roster_build",
+        enterprise=enterprise,
+        range=f"{start}..{end}",
+        license_report=settings.license_report,
+        seat_roster=settings.seat_roster,
+        consumed_licenses=settings.consumed_licenses,
+        scim_lookup=settings.scim_lookup,
+    )
 
     # 1. Historical entitlement: Copilot licence rows in the detailed usage report.
     if settings.license_report:
@@ -453,6 +488,14 @@ async def build_roster(
                 "Run one calendar month at a time for an exact historical roster."
             )
             notify("roster_source", source="license_report", ok=False, error="range too long")
+            log.warning(
+                "licence export skipped",
+                step="roster_source",
+                source="license_report",
+                reason="range too long",
+                days=span,
+                max_days=MAX_DETAILED_SPAN_DAYS,
+            )
         else:
             notify("phase", phase="roster", message="Requesting the detailed licence export")
             try:
@@ -469,6 +512,12 @@ async def build_roster(
             except (ReportError, GitHubError) as exc:
                 roster.warnings.append(f"Licence export unavailable ({exc}).")
                 notify("roster_source", source="license_report", ok=False, error=str(exc))
+                log.error(
+                    "licence export unavailable",
+                    step="roster_source",
+                    source="license_report",
+                    error=str(exc),
+                )
             else:
                 matched = _apply_license_rows(roster, export.rows)
                 roster.sources.append("license_report")
@@ -478,6 +527,14 @@ async def build_roster(
                     ok=True,
                     rows=len(export.rows),
                     licences=matched,
+                )
+                log.info(
+                    "licence export applied",
+                    step="roster_source",
+                    source="license_report",
+                    rows=len(export.rows),
+                    licence_rows=matched,
+                    seats=len(roster.seats),
                 )
                 if export.rows and not matched:
                     roster.warnings.append(
@@ -494,11 +551,25 @@ async def build_roster(
         except GitHubError as exc:
             roster.warnings.append(f"Copilot seat roster unavailable ({exc}).")
             notify("roster_source", source="copilot_seats", ok=False, error=str(exc))
+            log.error(
+                "Copilot seat roster unavailable",
+                step="roster_source",
+                source="copilot_seats",
+                error=str(exc),
+            )
         else:
             applied = _apply_seats(roster, seats)
             roster.sources.append("copilot_seats")
             roster.snapshot_path = _write_snapshot(enterprise, seats)
             notify("roster_source", source="copilot_seats", ok=True, seats=applied)
+            log.info(
+                "Copilot seats applied",
+                step="roster_source",
+                source="copilot_seats",
+                fetched=len(seats),
+                applied=applied,
+                snapshot=roster.snapshot_path,
+            )
 
     # 3. Identity enrichment: SAML NameID survives a login change.
     if settings.consumed_licenses:
@@ -507,13 +578,28 @@ async def build_roster(
             users = await fetch_consumed_licenses(client, enterprise)
         except GitHubError as exc:
             notify("roster_source", source="consumed_licenses", ok=False, error=str(exc))
+            log.warning(
+                "consumed licences unavailable",
+                step="roster_source",
+                source="consumed_licenses",
+                error=str(exc),
+            )
         else:
+            observed = 0
             for user in users:
                 observation = ident.from_consumed_license(user)
                 if observation is not None:
                     roster.ledger.observe(observation)
+                    observed += 1
             roster.sources.append("consumed_licenses")
             notify("roster_source", source="consumed_licenses", ok=True, users=len(users))
+            log.info(
+                "consumed licences applied",
+                step="roster_source",
+                source="consumed_licenses",
+                users=len(users),
+                identities=observed,
+            )
 
     # 4. EMU only: map the SCIM identifier that replaces a removed user's login.
     if settings.scim_lookup:
@@ -522,17 +608,40 @@ async def build_roster(
             scim_users = await fetch_scim_users(client, enterprise)
         except GitHubError as exc:
             notify("roster_source", source="scim", ok=False, error=str(exc))
+            log.debug(
+                "SCIM lookup unavailable (expected on non-EMU enterprises)",
+                step="roster_source",
+                source="scim",
+                error=str(exc),
+            )
         else:
+            observed = 0
             for user in scim_users:
                 observation = ident.from_scim_user(user)
                 if observation is not None:
                     roster.ledger.observe(observation)
+                    observed += 1
             if scim_users:
                 roster.sources.append("scim")
             notify("roster_source", source="scim", ok=True, users=len(scim_users))
+            log.info(
+                "SCIM identities applied",
+                step="roster_source",
+                source="scim",
+                users=len(scim_users),
+                identities=observed,
+            )
 
     # Collapse records that the ledger has since joined onto one person.
+    before_reconcile = len(roster.seats)
     roster.reconcile()
+    log.debug(
+        "roster reconciled",
+        step="reconcile",
+        before=before_reconcile,
+        after=len(roster.seats),
+        identities=len(roster.ledger),
+    )
 
     # Two records claiming the same handle is the visible symptom of an ambiguity the
     # ledger deliberately refuses to guess at: either an identity was re-issued (one
@@ -555,16 +664,40 @@ async def build_roster(
             "a handle that was released and reassigned. They are kept apart so nobody's "
             "usage is misattributed - check them before reclaiming licences."
         )
+        log.warning(
+            "handles claimed by more than one identity",
+            step="duplicates",
+            handles=len(shared),
+            detail=listing,
+        )
 
     # Fill in licensed days for anyone the licence export did not cover.
+    inferred = 0
     for record in roster.seats.values():
         record.display_name = record.display_name or record.login
         if not record.licensed_days:
             record.licensed_days = _seat_licensed_days(record, start, end)
+            inferred += 1
 
     if settings.ledger_enabled:
         roster.ledger.save(enterprise)
+        log.debug(
+            "identity ledger saved",
+            step="ledger_save",
+            enterprise=enterprise,
+            identities=len(roster.ledger),
+        )
 
+    log.info(
+        "roster build finished",
+        step="roster_build",
+        enterprise=enterprise,
+        seats=len(roster.seats),
+        identities=len(roster.ledger),
+        sources=",".join(roster.sources) or "none",
+        licensed_days_inferred=inferred,
+        warnings=len(roster.warnings),
+    )
     return roster
 
 
