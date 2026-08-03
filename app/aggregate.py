@@ -11,7 +11,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Mapping, Sequence
 
 from .logging_setup import get_logger
@@ -478,6 +478,27 @@ def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
 
 
+def _seat_licensed_day_set(seat: Any, start: date | None, end: date | None) -> set[str] | None:
+    """The exact days a roster record proves a licence for, or ``None`` when unknowable.
+
+    Prefers the days the licence export actually evidenced. Falls back to expanding the
+    seat's own window, which is all we have for someone no export covered.
+    """
+    evidenced = getattr(seat, "licensed_day_set", None)
+    if evidenced:
+        return set(evidenced)
+    if start is None or end is None:
+        return None
+    seat_start = to_date(getattr(seat, "seat_created_at", None)) or start
+    seat_end = to_date(getattr(seat, "pending_cancellation_date", None)) or end
+    first, last = max(start, seat_start), min(end, seat_end)
+    days: set[str] = set()
+    while first <= last:
+        days.add(first.isoformat())
+        first += timedelta(days=1)
+    return days
+
+
 def user_report(
     rows: Sequence[Row],
     schema: Schema,
@@ -496,8 +517,16 @@ def user_report(
     ledger = getattr(roster, "ledger", None)
     seats: Mapping[str, Any] = getattr(roster, "seats", {}) or {}
 
+    # Roster membership alone is not entitlement. A record only proves the person held a
+    # licence *in this window* if it covers at least one day of it, and that is only a
+    # question we can ask when the window itself parses.
+    window_start = to_date(getattr(roster, "start_date", "") or "")
+    window_end = to_date(getattr(roster, "end_date", "") or "")
+    window_known = window_start is not None and window_end is not None
+
     usage: dict[str, dict[str, Any]] = {}
     logins_seen: dict[str, str] = {}
+    out_of_window_rows = 0
 
     for row in filtered:
         raw_login = row.get(schema.user_column) if schema.user_column else None
@@ -518,9 +547,17 @@ def user_report(
             if value is not None:
                 bucket["measures"][measure] += value
         day = to_date(row.get(schema.date_column)) if schema.date_column else None
-        day_value = day.isoformat() if day else row.get("__date")
-        if day_value:
-            bucket["days"].add(str(day_value))
+        if day is None and row.get("__date"):
+            day = to_date(row.get("__date"))
+        if day is None:
+            continue
+        if window_known and not (window_start <= day <= window_end):
+            # Entitlement is clamped to the window, so activity has to be too, or a row
+            # the export returned just outside the range lifts active_days above
+            # licensed_days on its own. Counted rather than dropped silently.
+            out_of_window_rows += 1
+            continue
+        bucket["days"].add(day.isoformat())
 
     entries: list[dict[str, Any]] = []
 
@@ -572,13 +609,30 @@ def user_report(
         )
 
         licensed = seat is not None
+        if licensed and window_known and not to_number(base.get("licensed_days")):
+            # In the roster but covering none of the window: a seat that was assigned
+            # after the window closed, or cancelled before it opened. Reporting it as a
+            # licence holder is what inflates the licence count for a historical month.
+            licensed = False
         credits = round(bucket["credits"], 6) if bucket else 0.0
+
+        # Days with usage that the licence evidence does not cover. Real when a licence
+        # was removed mid-window, or when the usage needed no seat at all - so it is
+        # reported as its own number rather than left to look like bad arithmetic.
+        usage_days: set[str] = set(bucket["days"]) if bucket else set()
+        licensed_day_set = (
+            _seat_licensed_day_set(seat, window_start, window_end) if seat is not None else set()
+        )
+        unlicensed_days = (
+            sorted(usage_days - licensed_day_set) if licensed_day_set is not None else []
+        )
         base.update(
             {
                 "licensed": licensed,
                 "credits": credits,
                 "rows": bucket["rows"] if bucket else 0,
-                "active_days": len(bucket["days"]) if bucket else 0,
+                "active_days": len(usage_days),
+                "unlicensed_active_days": len(unlicensed_days),
                 "measures": (
                     {k: round(v, 6) for k, v in bucket["measures"].items()}
                     if bucket
@@ -586,6 +640,9 @@ def user_report(
                 ),
             }
         )
+        # Working evidence, not a reported column: at enterprise scale this is a list per
+        # user per day and it has already been reduced to the numbers above.
+        base.pop("licensed_day_set", None)
         if not licensed:
             base["status"] = USER_STATUS_USAGE_UNLICENSED
         elif bucket and credits:
@@ -595,7 +652,11 @@ def user_report(
         return base
 
     for key, seat in seats.items():
-        entries.append(build(key, seat))
+        entry = build(key, seat)
+        # A roster record that covered none of the window and consumed nothing in it is
+        # not a fact about this window, so it is not a row in a report about this window.
+        if entry["licensed"] or entry["rows"]:
+            entries.append(entry)
     for key in usage:
         if key not in seats:
             entries.append(build(key, None))
@@ -605,6 +666,11 @@ def user_report(
     licensed_total = sum(1 for e in entries if e["licensed"])
     idle = [e for e in entries if e["status"] == USER_STATUS_LICENSED_IDLE]
     unlicensed = [e for e in entries if e["status"] == USER_STATUS_USAGE_UNLICENSED]
+    # Licensed people who were nonetheless active on a day their licence does not cover.
+    # Worth separating from usage_unlicensed, which is people with no licence at all.
+    active_beyond_licence = [
+        e for e in entries if e["licensed"] and e["unlicensed_active_days"]
+    ]
 
     totals = {
         "users": len(entries),
@@ -614,7 +680,25 @@ def user_report(
         "usage_unlicensed": len(unlicensed),
         "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
         "credits": round(sum(e["credits"] for e in entries), 6),
+        "users_active_beyond_licence": len(active_beyond_licence),
+        "out_of_window_rows": out_of_window_rows,
     }
+
+    warnings: list[str] = []
+    if out_of_window_rows:
+        warnings.append(
+            f"{out_of_window_rows} usage row(s) fell outside the reported window and are "
+            "not counted in active days. Entitlement is clamped to the window, so activity "
+            "is too; the credits on those rows are still included."
+        )
+    if active_beyond_licence:
+        warnings.append(
+            f"{len(active_beyond_licence)} licensed user(s) were active on days their "
+            "licence does not cover. That is real rather than an arithmetic error - a "
+            "licence removed mid-window, or usage that needed no seat - and the per-user "
+            "unlicensed_active_days column says how many days each."
+        )
+
     log.info(
         "per-user report built",
         step="user_report",
@@ -628,6 +712,7 @@ def user_report(
         "users": entries,
         "roster": roster.summary() if roster is not None else None,
         "totals": totals,
+        "warnings": warnings,
     }
 
 
@@ -640,6 +725,7 @@ USER_CSV_COLUMNS = (
     "credits",
     "licensed_days",
     "active_days",
+    "unlicensed_active_days",
     "rows",
     "organizations",
     "plan_type",

@@ -335,7 +335,9 @@ function renderUsers(data) {
   const roster = data.roster;
   $('users').hidden = !roster && !users.length;
 
-  $('user-warnings').innerHTML = (roster && roster.warnings ? roster.warnings : [])
+  $('user-warnings').innerHTML = []
+    .concat(roster && roster.warnings ? roster.warnings : [])
+    .concat(data.warnings || [])
     .map((w) => `<div class="banner">${escapeHtml(w)}</div>`)
     .join('');
 
@@ -358,11 +360,11 @@ function renderUsers(data) {
   });
 
   const head = [
-    'user', 'login', 'status', 'credits', 'licensed days', 'active days', 'organisations',
-    'plan', 'last activity',
+    'user', 'login', 'status', 'credits', 'licensed days', 'active days',
+    'unlicensed days', 'organisations', 'plan', 'last activity',
   ];
   $('user-table').tHead.innerHTML =
-    `<tr>${head.map((h, i) => `<th class="${i >= 3 && i <= 5 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
+    `<tr>${head.map((h, i) => `<th class="${i >= 3 && i <= 6 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
 
   $('user-table').tBodies[0].innerHTML = visible
     .map((u) => {
@@ -376,6 +378,7 @@ function renderUsers(data) {
         <td class="num">${fmt(u.credits)}</td>
         <td class="num">${fmt(u.licensed_days)}</td>
         <td class="num">${fmt(u.active_days)}</td>
+        <td class="num">${u.unlicensed_active_days ? fmt(u.unlicensed_active_days) : ''}</td>
         <td>${escapeHtml((u.organizations || []).join(', '))}</td>
         <td>${escapeHtml(u.plan_type || '')}</td>
         <td>${escapeHtml((u.last_activity_at || '').slice(0, 10))}</td>

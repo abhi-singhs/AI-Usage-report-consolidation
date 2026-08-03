@@ -223,10 +223,17 @@ return any(h in blob for h in _LICENCE_HINTS) or sku.startswith("copilot")
                                                                       # seat, licen, subscription, usermonth
 ```
 
-From the matching rows it derives, per user: the set of distinct `date` values (→ `licensed_days`),
-the summed `net_amount` (→ `license_cost`), and the billed `organization`. Because a seat shared
+From the matching rows it derives, per user: the set of distinct `date` values, the summed
+`net_amount` (→ `license_cost`), and the billed `organization`. Because a seat shared
 across organisations is billed once, the `organization` column here is also how you find out *which*
 org was charged for a given user.
+
+The day *set* is what is carried on the record (`SeatRecord.licensed_day_set`), not a count.
+`licensed_days` is derived from it only once the roster has settled. This matters because one person
+routinely arrives as two records — the licence export knows a login, the seat roster knows the
+numeric ID — and reconciliation has to **union** their licensed days. Collapsing to a count early
+and combining with `max()` made two disjoint licensed periods compete instead of add up, which is
+how `active_days` came to exceed `licensed_days`.
 
 **31-day cap.** GitHub limits the detailed report to 31 days. Longer ranges skip this source with an
 explicit warning rather than failing, and fall back to the live seat roster. This is why the UI
@@ -251,6 +258,13 @@ GET /enterprises/{enterprise}/copilot/billing/seats?per_page=100&page=N
 Authoritative for *now*, and the source of `assignee.id` — the immutable numeric user ID that the
 whole identity ledger hangs off. It also supplies plan, seat start date, pending cancellation and
 last activity.
+
+Because it is a *right now* view, it is filtered against the report window before it is allowed to
+confer entitlement. A seat assigned after the window closed, or cancelled before it opened, held no
+licence during the window and is not counted as a licence holder for it — otherwise reporting a past
+month through today's roster would count every seat assigned since, inflating the licence count by
+every joiner in between. Those seats are still fed to the identity ledger, because the identity is
+useful even when the entitlement is not, and the run raises a warning naming how many were skipped.
 
 For anyone the licence export did not cover, `licensed_days` is computed from the seat window
 intersected with the report window:
@@ -435,6 +449,16 @@ any usage bucket with no matching seat.
 | `licensed_idle` | **Held a licence, consumed nothing** | The users the raw report cannot show — the reclaim list |
 | `usage_unlicensed` | Consumed credits, no licence row | Removed mid-cycle, or a roster source was unavailable |
 
+"Held a licence" means *during the reported window*, not *today*: a roster record only counts as
+licensed if it covers at least one day of the window (`licensed_days > 0`), and a record that
+covers none of it and consumed nothing in it is not a row in a report about that window at all.
+
+`active_days` is clamped to the same window as `licensed_days`, so a usage row the export returns
+just outside the requested range cannot lift one above the other; those rows are counted in
+`out_of_window_rows` and reported as a warning. What remains — a licensed user active on days their
+licence does not cover — is real, not arithmetic, and is reported per user as
+`unlicensed_active_days` (a licence removed mid-window, or usage that needed no seat).
+
 Each entry carries identity provenance alongside the numbers — `report_login` (what the export
 actually said), `identity_resolved` (whether that differed from the canonical login), `aliases`,
 `saml_name_id`, `scim_external_id` — so a row shown under a different name than the report used can
@@ -447,8 +471,8 @@ Totals include `licensed`, `licensed_active`, `licensed_idle`, `usage_unlicensed
 
 Because ledger merges can happen *after* seat records were created, `Roster.reconcile()` runs at the
 end of the roster pass: it re-resolves every seat record through the ledger, collapses records that
-now map to one person (max of `licensed_days`, sum of `license_cost`, union of orgs and sources) and
-re-keys the store. Without it, a person seen first in the licence export without a numeric ID and
+now map to one person (**union** of licensed days, sum of `license_cost`, union of orgs and sources)
+and re-keys the store. Without it, a person seen first in the licence export without a numeric ID and
 again in the seat roster with one would appear twice.
 
 Finally, any handle claimed by more than one identity is surfaced as a roster warning — the visible
