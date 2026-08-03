@@ -1099,3 +1099,28 @@ async def test_a_licence_held_in_the_window_survives_a_seat_re_added_later():
     assert "license_report" in ana["sources"]
     # The later seat's start date must not leak in as this window's entitlement.
     assert ana["seat_created_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_window_guard_never_drops_a_real_licence_holder():
+    """The one way the licensed_days guard could do harm, proved harmless.
+
+    If the detailed export dates its rows in a column _apply_license_rows does not
+    recognise, per-user day counts come out empty. build_roster then falls back to the
+    seat window intersected with the report window, and an export-only record has no
+    seat start - so it gets the full span, not zero, and stays a licence holder.
+    """
+    def licences_dated_oddly(_start: str, _end: str):
+        rows = []
+        for row in licence_rows("", ""):
+            row = dict(row)
+            row["period_start"] = row.pop("date")
+            rows.append(row)
+        return rows
+
+    result = await roster_for([], license_rows_for=licences_dated_oddly)
+    report = agg.user_report(result.rows, result.schema, result.roster)
+
+    assert {u["login"] for u in report["users"]} == {"ana", "bo"}
+    assert all(u["licensed"] for u in report["users"])
+    assert all(u["licensed_days"] == 3 for u in report["users"])  # the whole window
