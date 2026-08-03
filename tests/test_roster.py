@@ -922,3 +922,180 @@ async def test_a_contested_handle_is_reported_as_a_warning():
     warning = next(w for w in result.roster.warnings if "claimed by more than one" in w)
     assert "contractor" in warning
     assert "Ana Alvarez" in warning and "Bo Baxter" in warning
+
+
+# ------------------------------------------------- seat snapshot vs. window
+#
+# /copilot/billing/seats answers "who is billed right now". Reporting a past month
+# through it counted every seat assigned since, which is what turned a month with
+# ~3,200 licence holders into a ~16,000 row report.
+
+
+WINDOW = ("2026-07-01", "2026-07-03")
+
+
+async def roster_for(seats, **kwargs):
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=kwargs.pop("license_rows_for", licence_rows),
+        seats=seats,
+        **kwargs,
+    )
+    return await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_seat_assigned_after_the_window_is_not_a_licence_holder():
+    result = await roster_for(
+        [seat("ana", 1), seat("late", 9, created_at="2026-09-01T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+
+    assert {r.login for r in result.roster.seats.values()} == {"ana"}
+    assert any("assigned after" in w for w in result.roster.warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_seat_cancelled_before_the_window_is_not_a_licence_holder():
+    result = await roster_for(
+        [
+            seat("ana", 1),
+            seat("gone", 9, pending_cancellation_date="2026-06-01T00:00:00Z"),
+        ],
+        license_rows_for=lambda _s, _e: [],
+    )
+
+    assert {r.login for r in result.roster.seats.values()} == {"ana"}
+
+
+@pytest.mark.asyncio
+async def test_a_seat_starting_inside_the_window_is_licensed_for_part_of_it():
+    """Boundaries count: a seat that starts on the last day still covers that day."""
+    result = await roster_for(
+        [
+            seat("mid", 1, created_at="2026-07-02T00:00:00Z"),
+            seat("edge", 2, created_at="2026-07-03T00:00:00Z"),
+        ],
+        license_rows_for=lambda _s, _e: [],
+    )
+
+    days = {r.login: r.licensed_days for r in result.roster.seats.values()}
+    assert days == {"mid": 2, "edge": 1}
+
+
+@pytest.mark.asyncio
+async def test_the_licence_count_follows_the_window_not_the_seat_snapshot():
+    """The reported shape of the bug: a small month behind a large current roster."""
+    in_window = [seat("ana", 1), seat("bo", 2)]
+    assigned_later = [
+        seat(f"later{n}", 100 + n, created_at="2026-09-01T00:00:00Z") for n in range(20)
+    ]
+    result = await roster_for(in_window + assigned_later)
+
+    report = agg.user_report(result.rows, result.schema, result.roster)
+
+    assert {r.login for r in result.roster.seats.values()} == {"ana", "bo"}
+    assert len(report["users"]) == 2
+    assert report["totals"]["licensed"] == 2
+    assert all(u["licensed_days"] > 0 for u in report["users"])
+
+
+@pytest.mark.asyncio
+async def test_a_seat_outside_the_window_still_teaches_the_identity_ledger():
+    """Excluding a seat from entitlement must not cost us the identity behind it."""
+    result = await roster_for(
+        [seat("ana", 1), seat("late", 9, created_at="2026-09-01T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+
+    assert result.roster.ledger.resolve("late") is not None
+    assert result.roster.ledger.resolve("late").user_id == 9
+
+
+@pytest.mark.asyncio
+async def test_an_undated_window_keeps_every_seat():
+    """With no usable window there is nothing to test a seat against, so keep it."""
+    from app.roster import _seat_covers_window
+
+    late = seat("late", 9, created_at="2026-09-01T00:00:00Z")
+    assert _seat_covers_window(late, "", "") is True
+    assert _seat_covers_window(late, "not-a-date", "also-not") is True
+    assert _seat_covers_window(late, *WINDOW) is False
+
+
+# ------------------------------------------------------ ledger key round-trip
+#
+# Roster.reconcile and user_report both look an identity up by its own
+# Identity.key. The alias index is built from bare identifiers, so a prefixed
+# key used to miss and fall through to a weaker login lookup.
+
+
+def test_ledger_resolves_every_form_of_its_own_key():
+    ledger = ident.Ledger()
+    minted = [
+        ident.Identity(user_id=42, login="ana", sources=["seat"]),
+        ident.Identity(login="bo", saml_name_id="bo@acme.com", sources=["consumed"]),
+        ident.Identity(login="cy", scim_external_id="cy-ext-1234", sources=["audit"]),
+        ident.Identity(login="dee", sources=["usage"]),
+    ]
+    stored = [ledger.observe(observation) for observation in minted]
+
+    for identity in stored:
+        resolved = ledger.resolve(identity.key)
+        assert resolved is not None, f"{identity.key} did not resolve"
+        assert resolved.key == identity.key
+
+
+def test_resolving_an_unknown_key_still_returns_nothing():
+    """The prefix unwrap must not invent a match out of the prefix itself."""
+    ledger = ident.Ledger()
+    ledger.observe(ident.Identity(login="ana", sources=["usage"]))
+
+    assert ledger.resolve("login:nobody") is None
+    assert ledger.resolve("saml:nobody@acme.com") is None
+    assert ledger.resolve("login:") is None
+
+
+def test_a_seat_record_reconciles_onto_a_ledger_identity_without_its_login():
+    """A record whose login is opaque must still collapse onto the real person."""
+    from app.roster import Roster
+
+    hashed = "aa2bbd3898b8910656bb0eaadd1c25_acme"
+    roster = Roster(enterprise="acme", start_date=WINDOW[0], end_date=WINDOW[1])
+
+    # Seen first in the licence export under the deprovisioned handle...
+    opaque = roster.ledger.observe(ident.from_usage_login(hashed))
+    roster.record_for(opaque).sources.append("license_report")
+    # ...then the audit log says that handle used to be "dee".
+    roster.ledger.observe(
+        ident.from_audit_event(rename_event(old_login=hashed, new_login="dee", user_id=7))
+    )
+    roster.reconcile()
+
+    assert len(roster.seats) == 1
+    record = next(iter(roster.seats.values()))
+    assert record.user_id == 7
+    assert record.identity_key == "id:7"
+
+
+@pytest.mark.asyncio
+async def test_a_licence_held_in_the_window_survives_a_seat_re_added_later():
+    """Licensed in June, removed in July, re-added in September: still licensed in June.
+
+    The live seat is outside the window and cannot confer entitlement, but the licence
+    export is the authority for a past window and must not be overridden by it.
+    """
+    result = await roster_for(
+        [seat("ana", 1, created_at="2026-09-01T00:00:00Z")],
+    )
+
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["licensed"] is True
+    assert ana["status"] == "licensed_active"
+    assert "license_report" in ana["sources"]
+    # The later seat's start date must not leak in as this window's entitlement.
+    assert ana["seat_created_at"] is None

@@ -252,6 +252,13 @@ Authoritative for *now*, and the source of `assignee.id` — the immutable numer
 whole identity ledger hangs off. It also supplies plan, seat start date, pending cancellation and
 last activity.
 
+Because it is a *right now* view, it is filtered against the report window before it is allowed to
+confer entitlement. A seat assigned after the window closed, or cancelled before it opened, held no
+licence during the window and is not counted as a licence holder for it — otherwise reporting a past
+month through today's roster would count every seat assigned since, inflating the licence count by
+every joiner in between. Those seats are still fed to the identity ledger, because the identity is
+useful even when the entitlement is not, and the run raises a warning naming how many were skipped.
+
 For anyone the licence export did not cover, `licensed_days` is computed from the seat window
 intersected with the report window:
 
@@ -434,6 +441,10 @@ any usage bucket with no matching seat.
 | `licensed_active` | Held a licence, consumed credits | Normal |
 | `licensed_idle` | **Held a licence, consumed nothing** | The users the raw report cannot show — the reclaim list |
 | `usage_unlicensed` | Consumed credits, no licence row | Removed mid-cycle, or a roster source was unavailable |
+
+"Held a licence" means *during the reported window*, not *today*: a roster record only counts as
+licensed if it covers at least one day of the window (`licensed_days > 0`), and a record that
+covers none of it and consumed nothing in it is not a row in a report about that window at all.
 
 Each entry carries identity provenance alongside the numbers — `report_login` (what the export
 actually said), `identity_resolved` (whether that differed from the canonical login), `aliases`,

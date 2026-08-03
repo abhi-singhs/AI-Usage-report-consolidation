@@ -496,6 +496,13 @@ def user_report(
     ledger = getattr(roster, "ledger", None)
     seats: Mapping[str, Any] = getattr(roster, "seats", {}) or {}
 
+    # Roster membership alone is not entitlement. A record only proves the person held a
+    # licence *in this window* if it covers at least one day of it, and that is only a
+    # question we can ask when the window itself parses.
+    window_start = to_date(getattr(roster, "start_date", "") or "")
+    window_end = to_date(getattr(roster, "end_date", "") or "")
+    window_known = window_start is not None and window_end is not None
+
     usage: dict[str, dict[str, Any]] = {}
     logins_seen: dict[str, str] = {}
 
@@ -572,6 +579,11 @@ def user_report(
         )
 
         licensed = seat is not None
+        if licensed and window_known and not to_number(base.get("licensed_days")):
+            # In the roster but covering none of the window: a seat that was assigned
+            # after the window closed, or cancelled before it opened. Reporting it as a
+            # licence holder is what inflates the licence count for a historical month.
+            licensed = False
         credits = round(bucket["credits"], 6) if bucket else 0.0
         base.update(
             {
@@ -595,7 +607,11 @@ def user_report(
         return base
 
     for key, seat in seats.items():
-        entries.append(build(key, seat))
+        entry = build(key, seat)
+        # A roster record that covered none of the window and consumed nothing in it is
+        # not a fact about this window, so it is not a row in a report about this window.
+        if entry["licensed"] or entry["rows"]:
+            entries.append(entry)
     for key in usage:
         if key not in seats:
             entries.append(build(key, None))

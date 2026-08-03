@@ -345,29 +345,69 @@ def _apply_license_rows(roster: Roster, rows: Sequence[Mapping[str, Any]]) -> in
     return matched
 
 
-def _apply_seats(roster: Roster, seats: Sequence[Mapping[str, Any]]) -> int:
-    """Fold the live Copilot seat roster into the roster."""
+def _seat_covers_window(seat: Mapping[str, Any], start: Any, end: Any) -> bool:
+    """True when a live seat's own dates place it inside the reporting window.
+
+    ``/copilot/billing/seats`` answers "who is billed *right now*", so for any window
+    that is not today it also returns seats that did not exist yet. A seat assigned
+    after the window closed, or cancelled before it opened, was never part of it.
+    """
+    start_d, end_d = to_date(start), to_date(end)
+    if start_d is None or end_d is None:
+        # No usable window to test against: keep the seat rather than guess it away.
+        return True
+    created = to_date(seat.get("created_at"))
+    if created is not None and created > end_d:
+        return False
+    # A pending cancellation is the date the seat stops being billed, so a seat whose
+    # cancellation already landed before the window opened did not cover any of it.
+    cancelled = to_date(seat.get("pending_cancellation_date"))
+    if cancelled is not None and cancelled < start_d:
+        return False
+    return True
+
+
+def _apply_seats(
+    roster: Roster, seats: Sequence[Mapping[str, Any]], start: str = "", end: str = ""
+) -> tuple[int, int]:
+    """Fold the live Copilot seat roster into the roster, window-first.
+
+    Returns ``(applied, outside_window)``. Seats outside the window still teach the
+    identity ledger - that is what reconnects a usage row whose login has since been
+    rewritten - but they never mint a licence record for a window they did not cover.
+    """
     applied = 0
+    outside = 0
     for seat in seats:
         observation = ident.from_seat(seat)
         if observation is None:
             continue
         identity = roster.ledger.observe(observation)
+
+        in_window = _seat_covers_window(seat, start, end)
+        if not in_window and roster.seats.get(identity.key) is None:
+            # Not licensed in this window by any source: enrich the ledger only.
+            outside += 1
+            continue
+
         record = roster.record_for(identity)
         applied += 1
 
         if "copilot_seats" not in record.sources:
             record.sources.append("copilot_seats")
         record.plan_type = seat.get("plan_type") or record.plan_type
-        record.seat_created_at = seat.get("created_at") or record.seat_created_at
-        record.pending_cancellation_date = (
-            seat.get("pending_cancellation_date") or record.pending_cancellation_date
-        )
+        if in_window:
+            # Only an in-window seat may describe this window's entitlement dates;
+            # a later seat's start would otherwise drive _seat_licensed_days.
+            record.seat_created_at = seat.get("created_at") or record.seat_created_at
+            record.pending_cancellation_date = (
+                seat.get("pending_cancellation_date") or record.pending_cancellation_date
+            )
         activity = seat.get("last_activity_at")
         if activity and (not record.last_activity_at or str(activity) > record.last_activity_at):
             record.last_activity_at = str(activity)
             record.last_activity_editor = seat.get("last_activity_editor")
-    return applied
+    return applied, outside
 
 
 def _span_days(start: str, end: str) -> int:
@@ -539,16 +579,30 @@ async def build_roster(
                 error=str(exc),
             )
         else:
-            applied = _apply_seats(roster, seats)
+            applied, outside = _apply_seats(roster, seats, start, end)
             roster.sources.append("copilot_seats")
             roster.snapshot_path = _write_snapshot(enterprise, seats)
-            notify("roster_source", source="copilot_seats", ok=True, seats=applied)
+            if outside:
+                roster.warnings.append(
+                    f"{outside} of {len(seats)} current Copilot seat(s) were assigned after "
+                    f"{end} or cancelled before {start}, so they held no licence in this "
+                    "window and are not counted as licence holders for it. The seat list is "
+                    "a snapshot of today, not of the reported month."
+                )
+            notify(
+                "roster_source",
+                source="copilot_seats",
+                ok=True,
+                seats=applied,
+                outside_window=outside,
+            )
             log.info(
                 "Copilot seats applied",
                 step="roster_source",
                 source="copilot_seats",
                 fetched=len(seats),
                 applied=applied,
+                outside_window=outside,
                 snapshot=roster.snapshot_path,
             )
 

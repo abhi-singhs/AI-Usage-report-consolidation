@@ -56,6 +56,25 @@ def _key(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+# The prefixes ``Identity.key`` builds its keys from. ``id:`` is deliberately absent:
+# the alias index already carries ``id:<n>`` verbatim, and stripping it would turn a
+# numeric account ID into a bare string that could match somebody's login.
+_KEY_PREFIXES = ("login:", "saml:", "scimid:", "scim:")
+
+
+def _bare_key(text: str) -> str:
+    """The identifier inside an ``Identity.key``, or ``""`` when it is not one.
+
+    The alias index is keyed by bare identifiers, so a prefixed key has to be unwrapped
+    before it can be looked up there.
+    """
+    lowered = _key(text)
+    for prefix in _KEY_PREFIXES:
+        if lowered.startswith(prefix):
+            return lowered[len(prefix) :]
+    return ""
+
+
 def _merge_list(existing: list[str], incoming: Iterable[Any]) -> list[str]:
     seen = {_key(item) for item in existing}
     for item in incoming:
@@ -367,7 +386,20 @@ class Ledger:
             key = self._index.get(f"id:{value}")
             return self._by_key.get(key) if key else None
         text = str(value).strip()
+
+        # An ``Identity.key`` is itself a legitimate thing to look up: the roster and
+        # the per-user join both carry seats keyed by it. The alias index is built from
+        # *bare* identifiers, so a prefixed key ("login:ana", "saml:ana@acme.com") would
+        # miss there and silently fall through to a weaker lookup. Answer it directly
+        # from the store instead, which is exact and cannot collide across kinds.
+        direct = self._by_key.get(_key(text))
+        if direct is not None:
+            return direct
+
         probes = [_key(text), f"id:{text}"]
+        bare = _bare_key(text)
+        if bare:
+            probes.append(bare)
         if not strict:
             probes.append(_key(text.split("@")[0]))
         for probe in probes:
