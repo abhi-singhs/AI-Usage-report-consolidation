@@ -1124,3 +1124,127 @@ async def test_the_window_guard_never_drops_a_real_licence_holder():
     assert {u["login"] for u in report["users"]} == {"ana", "bo"}
     assert all(u["licensed"] for u in report["users"])
     assert all(u["licensed_days"] == 3 for u in report["users"])  # the whole window
+
+
+# ------------------------------------------- licensed days vs. active days
+#
+# Licence days used to be reduced to a count the moment they were recorded, then
+# combined with max(). Usage days were kept as a set and unioned. One person
+# arriving as two records - the licence export knows a login, the seat roster
+# knows the numeric ID - therefore had their licence days chosen and their usage
+# days added, so active days could exceed licensed days.
+
+
+def test_two_licensed_periods_for_one_person_add_up():
+    """The reported shape: licensed 8, active 9, from 5 + 4 licensed days."""
+    from app.roster import Roster, SeatRecord
+
+    roster = Roster(enterprise="acme", start_date="2026-07-01", end_date="2026-07-31")
+    early = SeatRecord(login="ana", licensed_day_set={f"2026-07-{d:02d}" for d in range(1, 6)})
+    late = SeatRecord(login="ana", licensed_day_set={f"2026-07-{d:02d}" for d in range(20, 24)})
+
+    early.merge(late)
+
+    # max() would have said 5.
+    assert len(early.licensed_day_set) == 9
+    assert early.licensed_day_set.isdisjoint({"2026-07-06"})
+
+
+@pytest.mark.asyncio
+async def test_licence_days_survive_an_identity_merge_that_happens_later():
+    """Days recorded under a deprovisioned handle must join the person's real record.
+
+    The licence export names the person twice - once under the handle their account
+    was rewritten to, once under the readable one - and only the audit rename joins
+    them, after both records already exist.
+    """
+    hashed = "aa2bbd3898b8910656bb0eaadd1c25_acme"
+
+    def split_licence_rows(_start: str, _end: str):
+        template = licence_rows("", "")[0]
+        rows = []
+        for day, login in (("2026-07-01", hashed), ("2026-07-02", hashed),
+                           ("2026-07-03", "dee")):
+            rows.append({**template, "date": day, "username": login})
+        return rows
+
+    api = FakeGitHub(
+        rows_for=lambda _s, _e: [
+            {"date": "2026-07-01", "organization": "acme", "user": hashed, "ai_credits": "5"},
+            {"date": "2026-07-02", "organization": "acme", "user": hashed, "ai_credits": "5"},
+            {"date": "2026-07-03", "organization": "acme", "user": "dee", "ai_credits": "5"},
+        ],
+        license_rows_for=split_licence_rows,
+        seats=[],
+        audit_events=[rename_event(old_login=hashed, new_login="dee", user_id=7)],
+    )
+    result = await collect(
+        BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+
+    assert len(report["users"]) == 1
+    person = report["users"][0]
+    # 2 days under the hashed handle + 1 under the readable one.
+    assert person["licensed_days"] == 3
+    assert person["active_days"] == 3
+    assert person["active_days"] <= person["licensed_days"]
+    assert person["unlicensed_active_days"] == 0
+
+
+@pytest.mark.asyncio
+async def test_usage_dated_outside_the_window_does_not_inflate_active_days():
+    """Entitlement is clamped to the window, so activity has to be clamped too."""
+    def straddling_usage(_start: str, _end: str):
+        return [
+            {"date": "2026-07-01", "organization": "acme", "user": "ana", "ai_credits": "5"},
+            {"date": "2026-07-02", "organization": "acme", "user": "ana", "ai_credits": "5"},
+            # One day past the requested end: an export boundary artefact.
+            {"date": "2026-07-04", "organization": "acme", "user": "ana", "ai_credits": "5"},
+        ]
+
+    api = FakeGitHub(
+        rows_for=straddling_usage,
+        license_rows_for=lambda _s, _e: [
+            {**licence_rows("", "")[0], "date": d} for d in ("2026-07-01", "2026-07-02")
+        ],
+        seats=[],
+    )
+    result = await collect(
+        BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["active_days"] == 2  # not 3
+    assert ana["licensed_days"] == 2
+    assert report["totals"]["out_of_window_rows"] == 1
+    assert any("outside the reported window" in w for w in report["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_genuine_usage_without_a_licence_is_still_reported():
+    """Clamping must not hide the real finding it was brought in to disambiguate."""
+    def usage_after_the_licence_ends(_start: str, _end: str):
+        return [
+            {"date": "2026-07-01", "organization": "acme", "user": "ana", "ai_credits": "5"},
+            {"date": "2026-07-03", "organization": "acme", "user": "ana", "ai_credits": "5"},
+        ]
+
+    api = FakeGitHub(
+        rows_for=usage_after_the_licence_ends,
+        # Licensed on the 1st only; active again on the 3rd.
+        license_rows_for=lambda _s, _e: [{**licence_rows("", "")[0], "date": "2026-07-01"}],
+        seats=[],
+    )
+    result = await collect(
+        BASE, "acme", "2026-07-01", "2026-07-03", mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["licensed_days"] == 1
+    assert ana["active_days"] == 2
+    assert ana["unlicensed_active_days"] == 1
+    assert report["totals"]["users_active_beyond_licence"] == 1
+    assert any("licence does not cover" in w for w in report["warnings"])

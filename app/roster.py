@@ -86,6 +86,13 @@ class SeatRecord:
     last_activity_at: str | None = None
     last_activity_editor: str | None = None
     licensed_days: int = 0
+    # The exact days a licence line item was seen for this person. Kept as a set, not a
+    # count, because one person routinely arrives as two records - the licence export
+    # knows a login, the seat roster knows the numeric ID - and two disjoint licensed
+    # periods for one person have to add up rather than compete. ``licensed_days`` is
+    # derived from this once the roster has settled; it only stands on its own when no
+    # export covered the person and the seat window had to be estimated instead.
+    licensed_day_set: set[str] = field(default_factory=set)
     license_cost: float = 0.0
     sources: list[str] = field(default_factory=list)
 
@@ -102,6 +109,7 @@ class SeatRecord:
             "last_activity_at": self.last_activity_at,
             "last_activity_editor": self.last_activity_editor,
             "licensed_days": self.licensed_days,
+            "licensed_day_set": sorted(self.licensed_day_set),
             "license_cost": round(self.license_cost, 6),
             "sources": list(self.sources),
         }
@@ -122,6 +130,10 @@ class SeatRecord:
         ):
             self.last_activity_at = other.last_activity_at
             self.last_activity_editor = other.last_activity_editor
+        self.licensed_day_set |= other.licensed_day_set
+        # Disjoint licensed periods add up. max() is only the right answer for records
+        # that never carried a day set, where the number is a seat-window estimate of
+        # the same window rather than a count of different days.
         self.licensed_days = max(self.licensed_days, other.licensed_days)
         self.license_cost += other.license_cost
         for org in other.organizations:
@@ -217,6 +229,7 @@ class Roster:
                 last_activity_at=value.get("last_activity_at"),
                 last_activity_editor=value.get("last_activity_editor"),
                 licensed_days=int(value.get("licensed_days") or 0),
+                licensed_day_set=set(value.get("licensed_day_set") or []),
                 license_cost=float(value.get("license_cost") or 0.0),
                 sources=list(value.get("sources") or []),
             )
@@ -306,7 +319,6 @@ async def fetch_consumed_licenses(client: GitHubClient, enterprise: str) -> list
 def _apply_license_rows(roster: Roster, rows: Sequence[Mapping[str, Any]]) -> int:
     """Fold Copilot licence line items from a ``detailed`` export into the roster."""
     matched = 0
-    per_user_days: dict[str, set[str]] = {}
 
     for row in rows:
         if not is_copilot_license_row(row):
@@ -331,16 +343,14 @@ def _apply_license_rows(roster: Roster, rows: Sequence[Mapping[str, Any]]) -> in
 
         day = to_date(_text(row, "date", "usage_date", "day"))
         if day is not None:
-            per_user_days.setdefault(identity.key, set()).add(day.isoformat())
+            # Straight onto the record. Collecting these by identity key and applying
+            # them afterwards used to drop any set whose key had moved on since the row
+            # was read, and reconcile() unions the sets for us once it collapses records.
+            record.licensed_day_set.add(day.isoformat())
 
         cost = to_number(_text(row, "net_amount", "gross_amount", "quantity"))
         if cost is not None:
             record.license_cost += cost
-
-    for key, days in per_user_days.items():
-        record = roster.seats.get(key)
-        if record is not None:
-            record.licensed_days = max(record.licensed_days, len(days))
 
     return matched
 
@@ -416,6 +426,14 @@ def _span_days(start: str, end: str) -> int:
     if start_d is None or end_d is None:
         return 0
     return (end_d - start_d).days + 1
+
+
+def _within(day: Any, start: Any, end: Any) -> bool:
+    """True when a day falls inside the reporting window, or the window is unusable."""
+    start_d, end_d, day_d = to_date(start), to_date(end), to_date(day)
+    if start_d is None or end_d is None or day_d is None:
+        return True
+    return start_d <= day_d <= end_d
 
 
 def _seat_licensed_days(record: SeatRecord, start: str, end: str) -> int:
@@ -743,11 +761,18 @@ async def build_roster(
             detail=listing,
         )
 
-    # Fill in licensed days for anyone the licence export did not cover.
+    # Settle licensed days now that reconcile has unioned every day set onto one record.
     inferred = 0
     for record in roster.seats.values():
         record.display_name = record.display_name or record.login
-        if not record.licensed_days:
+        # Days the export actually evidenced beat any estimate; the seat window is only
+        # a stand-in for people no export covered.
+        record.licensed_day_set = {
+            day for day in record.licensed_day_set if _within(day, start, end)
+        }
+        if record.licensed_day_set:
+            record.licensed_days = len(record.licensed_day_set)
+        elif not record.licensed_days:
             record.licensed_days = _seat_licensed_days(record, start, end)
             inferred += 1
 

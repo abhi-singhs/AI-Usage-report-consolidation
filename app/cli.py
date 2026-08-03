@@ -127,7 +127,9 @@ def render_table(result: dict[str, Any]) -> str:
 
 
 def render_users_table(result: dict[str, Any]) -> str:
-    header = ["user", "login", "status", "credits", "lic.days", "active days", "org"]
+    header = [
+        "user", "login", "status", "credits", "lic.days", "active days", "unlic.days", "org",
+    ]
     table = [header]
     for user in result.get("users") or []:
         table.append(
@@ -138,6 +140,7 @@ def render_users_table(result: dict[str, Any]) -> str:
                 f"{user.get('credits', 0):,.2f}",
                 str(user.get("licensed_days", 0)),
                 str(user.get("active_days", 0)),
+                str(user.get("unlicensed_active_days", 0) or ""),
                 ", ".join(user.get("organizations") or []),
             ]
         )
@@ -151,6 +154,7 @@ def render_users_table(result: dict[str, Any]) -> str:
             f"{totals.get('credits', 0):,.2f}",
             "",
             "",
+            str(totals.get("users_active_beyond_licence", 0) or ""),
             "",
         ]
     )
@@ -159,7 +163,7 @@ def render_users_table(result: dict[str, Any]) -> str:
     lines = []
     for index, row in enumerate(table):
         cells = [
-            cell.ljust(widths[i]) if i in (0, 1, 2, 6) else cell.rjust(widths[i])
+            cell.ljust(widths[i]) if i in (0, 1, 2, 7) else cell.rjust(widths[i])
             for i, cell in enumerate(row)
         ]
         lines.append("  ".join(cells).rstrip())
