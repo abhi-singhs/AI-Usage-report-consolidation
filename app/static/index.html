@@ -62,6 +62,7 @@
         <label class="check"><input type="checkbox" id="reuse_existing" checked /> Reuse completed exports</label>
         <label class="check"><input type="checkbox" id="cache_enabled" checked /> Use local cache</label>
         <label class="check"><input type="checkbox" id="include_roster" checked /> Include licence holders with no usage</label>
+        <label class="check"><input type="checkbox" id="refresh_enterprise_teams" /> Re-read the enterprise team list</label>
       </div>
 
       <details class="advanced">
@@ -155,7 +156,9 @@
     <p class="hint">
       Every user who held a Copilot licence in this window, including those who used no AI
       credits. Usernames rewritten to a SCIM identifier are resolved back through the
-      identity ledger.
+      identity ledger. <b>Assigned by</b> names the organisation billed for the seat, or
+      the enterprise team it was granted through when no organisation granted it; the CSV
+      spells it <code>org:name</code> or <code>ent_team:name</code>.
     </p>
     <div id="user-warnings"></div>
     <div class="totals" id="user-totals"></div>

@@ -86,6 +86,8 @@ class Settings:
     consumed_licenses: bool = True
     audit_log: bool = True
     audit_lookback_days: int = 180
+    enterprise_teams: bool = True
+    enterprise_teams_refresh: bool = False
     ledger_enabled: bool = True
 
     @classmethod
@@ -111,6 +113,8 @@ class Settings:
             consumed_licenses=_env_bool("CONSUMED_LICENSES", True),
             audit_log=_env_bool("AUDIT_LOG", True),
             audit_lookback_days=max(1, _env_int("AUDIT_LOOKBACK_DAYS", 180)),
+            enterprise_teams=_env_bool("ENTERPRISE_TEAMS", True),
+            enterprise_teams_refresh=_env_bool("ENTERPRISE_TEAMS_REFRESH", False),
             ledger_enabled=_env_bool("LEDGER_ENABLED", True),
         )
 

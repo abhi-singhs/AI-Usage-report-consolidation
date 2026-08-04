@@ -155,6 +155,7 @@ async function runJob(event) {
     reuse_existing: $('reuse_existing').checked,
     cache_enabled: $('cache_enabled').checked,
     include_roster: $('include_roster').checked,
+    refresh_enterprise_teams: $('refresh_enterprise_teams').checked,
   };
   if (state.token) payload.token = state.token;
   const apiUrl = $('api_url').value.trim();
@@ -345,6 +346,32 @@ const ACCOUNT_STATUS_LABELS = {
   unknown: 'Unknown',
 };
 
+const LICENSE_SOURCE_LABELS = {
+  organization: 'org',
+  enterprise_team: 'ent team',
+};
+
+const LICENSE_SOURCE_ORIGIN_LABELS = {
+  granting_org: 'the organisation billed for the seat',
+  team_list: 'the local enterprise team list',
+  assigning_team: "the seat's assigning team",
+  audit_log: 'a seat assignment in the audit log',
+};
+
+// The name plus what kind of thing it is, because "acme-platform" alone does not say
+// whether a licence came through an organisation or an enterprise team. The CSV says the
+// same thing as one `assigned_by` field, prefixed `org:` or `ent_team:`.
+function assignedBy(user) {
+  const name = user.license_source || '';
+  if (!name) return '';
+  const kind = LICENSE_SOURCE_LABELS[user.license_source_type] || '';
+  const origin = LICENSE_SOURCE_ORIGIN_LABELS[user.license_source_origin] || '';
+  const pill = kind
+    ? ` <span class="pill"${origin ? ` title="From ${escapeHtml(origin)}"` : ''}>${escapeHtml(kind)}</span>`
+    : '';
+  return `${escapeHtml(name)}${pill}`;
+}
+
 function renderUsers(data) {
   const users = data.users || [];
   const roster = data.roster;
@@ -358,6 +385,7 @@ function renderUsers(data) {
 
   const t = data.totals || {};
   const seat = t.seat_status_counts || {};
+  const bySource = t.license_source_counts || {};
   $('user-totals').innerHTML = [
     tile(fmt(t.licensed), 'licences'),
     tile(fmt(t.licensed_inactive), 'zero-usage licences'),
@@ -365,6 +393,7 @@ function renderUsers(data) {
     tile(fmt(t.licensed_deprovisioned), 'licences, account gone'),
     tile(fmt(seat.pending_cancellation), 'pending cancellation'),
     tile(fmt(t.unlicensed_active), 'usage, no licence'),
+    tile(fmt(bySource.enterprise_team), 'via enterprise team'),
     tile(fmt(t.identities_resolved), 'identities resolved'),
   ].join('');
 
@@ -374,14 +403,15 @@ function renderUsers(data) {
     if (state.userStatus && u.user_status !== state.userStatus) return false;
     if (state.accountStatus && u.account_status !== state.accountStatus) return false;
     if (!search) return true;
-    return [u.display_name, u.login, u.report_login, u.saml_name_id, u.scim_external_id]
+    return [u.display_name, u.login, u.report_login, u.saml_name_id, u.scim_external_id,
+      u.license_source, u.assigned_by]
       .concat(u.aliases || [])
       .some((v) => String(v || '').toLowerCase().includes(search));
   });
 
   const head = [
     'user', 'login', 'seat', 'usage', 'account', 'credits', 'licensed days', 'active days',
-    'unlicensed days', 'organisations', 'plan', 'licence ends', 'last activity',
+    'unlicensed days', 'organisations', 'assigned by', 'plan', 'licence ends', 'last activity',
   ];
   $('user-table').tHead.innerHTML =
     `<tr>${head.map((h, i) => `<th class="${i >= 5 && i <= 8 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
@@ -408,6 +438,7 @@ function renderUsers(data) {
         <td class="num">${fmt(u.active_days)}</td>
         <td class="num">${u.unlicensed_active_days ? fmt(u.unlicensed_active_days) : ''}</td>
         <td>${escapeHtml((u.organizations || []).join(', '))}</td>
+        <td>${assignedBy(u)}</td>
         <td>${escapeHtml(u.plan_type || '')}</td>
         <td>${cancelCell}</td>
         <td>${escapeHtml((u.last_activity_at || '').slice(0, 10))}</td>

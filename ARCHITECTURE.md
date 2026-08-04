@@ -7,6 +7,7 @@ different families of API, and joins the answers together:
 | --- | --- | --- |
 | **Who consumed AI credits, and how many?** | Usage report exports | Metered — only emits rows for activity that happened |
 | **Who held a Copilot licence?** | Entitlement APIs + licence line items | Roster — exists whether or not the person did anything |
+| **Where did that licence come from?** | The billed organisation, or the enterprise team list | Provenance — which is where a reclaim conversation has to go |
 
 Asking only the first question is the mistake this tool exists to correct. The `ai_credit` usage
 report has no row for a user who held a licence all month and never opened Copilot, so on its own
@@ -41,9 +42,10 @@ app/
   ratelimit.py     Shared pacing, primary + secondary rate limit handling, backoff
   github_client.py Async HTTP with retries; artifact download
   reports.py       The usage report export dance: create -> poll -> download -> parse
-  roster.py        Licence roster from four sources
-  audit_log.py     Enterprise audit-log reader: rename + external-identity events
+  roster.py        Licence roster from four sources, plus where each licence came from
+  audit_log.py     Enterprise audit-log reader: rename, external-identity and seat-grant events
   identity.py      The identity ledger: who is who, across renames and SCIM IDs
+  enterprise_teams.py  The local enterprise team list: who sits in which enterprise team
   aggregate.py     Schema detection, per-day rollup, and the roster-usage join
   engine.py        Orchestration: collection strategy + roster pass
   jobs.py          In-memory job runner, SSE event bus, disk persistence
@@ -53,10 +55,10 @@ app/
 ```
 
 The dependency direction is one-way: `main`/`cli` → `jobs` → `engine` → {`reports`, `roster`} →
-{`github_client`, `identity`, `audit_log`} → `ratelimit`/`config`. `aggregate` is a leaf that
-everything reads from and nothing in it reaches back out — which is why `roster.py` imports from
-`aggregate.py` and never the reverse. `logging_setup` sits below everything and imports only
-`config`.
+{`github_client`, `identity`, `audit_log`, `enterprise_teams`} → `ratelimit`/`config`. `aggregate`
+is a leaf that everything reads from and nothing in it reaches back out — which is why `roster.py`
+imports from `aggregate.py` and never the reverse. `logging_setup` sits below everything and
+imports only `config`.
 
 ```mermaid
 flowchart TD
@@ -68,11 +70,16 @@ flowchart TD
     ROS --> SEATS[copilot/billing/seats]
     ROS --> LIC[consumed-licenses]
     ROS --> AUD[audit-log]
+    ROS --> TEAMS[enterprise teams<br/>local list]
     REP2 --> LED[(identity ledger)]
     SEATS --> LED
     LIC --> LED
     AUD --> LED
     LED --> RST[Roster: SeatRecord per person]
+    TEAMS --> SRC[licence source:<br/>org or enterprise team]
+    SEATS --> SRC
+    AUD --> SRC
+    SRC --> RST
     REP --> JOIN[aggregate.user_report]
     RST --> JOIN
     JOIN --> OUT[seat_status x user_status x account_status]
@@ -196,8 +203,8 @@ the same type and exact range, avoiding a rebuild entirely.
 
 ## Part 2 — the entitlement side
 
-`roster.build_roster` consults four sources in order. Each one is independently switchable and
-independently failure-tolerant.
+`roster.build_roster` consults four sources in order, then a fifth that says where each licence came
+from. Each one is independently switchable and independently failure-tolerant.
 
 ### 1. The `detailed` export — historical licence rows
 
@@ -340,6 +347,68 @@ Three properties of this endpoint shape the implementation:
 This is the source that makes a deprovisioned or renamed user traceable. Unlike the seats and
 SCIM views, which describe who exists *now*, a rename event records what a login **used to be** —
 which is precisely what a months-old usage report needs.
+
+### 5. Enterprise teams — where the licence came from
+
+The four sources above answer *whether* somebody held a licence. A fifth answers *where it came
+from*, because a Copilot seat is granted either by an organisation or by an **enterprise team**, and
+"assigned by" is a reclaim question: you cancel a seat wherever it was granted.
+
+```
+GET /enterprises/{enterprise}/teams                        → [{id, name, slug: "ent:platform", …}]
+GET /enterprises/{enterprise}/teams/{slug}/memberships      → [{login, id, …}]
+```
+
+`enterprise_teams.py` folds the two into one map keyed by numeric user ID *and* by lowercased login,
+persists it at `out/identity/enterprise-teams-<enterprise>.json`, and **reads it back on subsequent
+runs without calling the API again**. Membership changes far more slowly than usage does and listing
+it costs one request per team, so cache-first is the right default; `ENTERPRISE_TEAMS_REFRESH` /
+`--refresh-enterprise-teams` forces a re-read, and every run that works from the snapshot warns and
+names the date it was captured, so nobody reads a month-old membership as today's.
+
+Two constraints shape it:
+
+- **A different credential again.** These endpoints need a *classic* PAT with `read:enterprise` and
+  reject fine-grained tokens outright. A refusal degrades to a warning; team-granted licences then
+  fall back to the seat payload or the audit log.
+- **Team membership does not mint identities.** Members are matched to existing roster records by
+  user ID, then by login and its ledger aliases, but they are never fed to the ledger as
+  observations. Membership is evidence about *entitlement*, not a new sighting of a person, and
+  observing every member of every team would fill the ledger with people who hold no licence.
+
+`copilot.cfb_seat_added` is the last resort, read through the same audit-log machinery. Its
+`seat_assignment` payload is not contractual — it arrives nested, JSON-encoded, or flattened — so
+`team_from_seat_event` walks whatever it is given and keeps only what is unambiguously an
+*enterprise* team: the `ent:` slug prefix GitHub gives every enterprise team, or an explicit
+enterprise type marker beside the name. Anything else returns `""`. The query is skipped entirely
+unless at least one record is still unattributed after the cheaper sources, because it is a full
+paginated audit read.
+
+### The order of precedence
+
+`_settle_license_source` runs once, after reconciliation, and takes the first match:
+
+| Order | Evidence | `license_source_origin` |
+| --- | --- | --- |
+| 1 | The organisation billed for the seat: `seat.organization.login`, or the licence export's `organization` column | `granting_org` |
+| 2 | The local enterprise team list | `team_list` |
+| 3 | `seat.assigning_team`, when it is an enterprise team | `assigning_team` |
+| 4 | `copilot.cfb_seat_added` | `audit_log` |
+| — | Nothing qualified → blank | *(empty)* |
+
+Only the **granting** organisation competes. `SeatRecord.organizations` — every organisation the
+person belongs to, partly built from consumed-licences member roles — deliberately does not feed
+this: a team-licensed person is usually an organisation member too, so using membership here would
+mask every enterprise team in the enterprise. That is why `license_org` is a separate field
+populated by exactly two sources.
+
+An organisation team appearing as `assigning_team` is ignored rather than reported, because rung 1
+already answers for it and outranks it anyway.
+
+Nothing is invented at the bottom of the ladder. A person no source can place is left blank, because
+a wrong attribution sends a reclaim conversation to the wrong team, which is worse than an admitted
+gap. The audit log's 180-day retention makes this a real case: a seat granted a year ago through a
+team that has since been deleted has no surviving evidence anywhere.
 
 ### Pagination guard
 
@@ -526,11 +595,16 @@ licence does not cover — is real, not arithmetic, and is reported per user as
 Each entry carries identity provenance alongside the numbers — `report_login` (what the export
 actually said), `identity_resolved` (whether that differed from the canonical login), `aliases`,
 `saml_name_id`, `scim_external_id` — so a row shown under a different name than the report used can
-be audited rather than taken on faith.
+be audited rather than taken on faith. It carries licence provenance too: `license_source`,
+`license_source_type` and `license_source_origin`, settled by
+[the order of precedence](#the-order-of-precedence), plus `assigned_by` — the first two folded into
+one prefixed field (`org:acme-eng`, `ent_team:Payments`) because a spreadsheet column holding bare
+names cannot say which kind of thing it is naming. That is the only form the CSV carries; the JSON
+keeps all four.
 
 Totals include `licensed`, `licensed_active`, `licensed_inactive`, `unlicensed_active`,
 `licensed_deprovisioned` and `identities_resolved`, plus a full breakdown per axis in
-`seat_status_counts`, `user_status_counts` and `account_status_counts`.
+`seat_status_counts`, `user_status_counts`, `account_status_counts` and `license_source_counts`.
 
 ### Reconciliation
 
@@ -539,6 +613,10 @@ end of the roster pass: it re-resolves every seat record through the ledger, col
 now map to one person (**union** of licensed days, sum of `license_cost`, union of orgs and sources)
 and re-keys the store. Without it, a person seen first in the licence export without a numeric ID and
 again in the seat roster with one would appear twice.
+
+The licence source is settled *after* reconciliation, for the same reason: it has to see one whole
+record per person, with the user ID and the login the ledger finally settled on, or a renamed person
+would be looked up in the team list under a handle they no longer wear.
 
 Finally, any handle claimed by more than one identity is surfaced as a roster warning — the visible
 symptom of the one ambiguity the ledger refuses to guess at.
@@ -574,6 +652,10 @@ python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
 # seats still billed to accounts that have gone
 python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
   --users --account-status deprovisioned
+
+# after re-reading enterprise team membership rather than trusting the local copy
+python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
+  --users --refresh-enterprise-teams
 ```
 
 Progress goes to stderr and data to stdout. Exit codes: `0` success, `1` API/report failure,
@@ -583,7 +665,8 @@ Progress goes to stderr and data to stdout. Exit codes: `0` success, `1` API/rep
 
 A dependency-free page: month picker, live SSE progress with a rate-limit meter, per-day chart and
 table with group-by, and a **Licence holders** tab with independent licence, usage and account
-filters plus a search box that also matches SCIM IDs and former logins.
+filters, an **assigned by** column naming the organisation or enterprise team behind each seat, and
+a search box that also matches SCIM IDs, former logins and the licence source.
 
 ---
 
@@ -644,11 +727,13 @@ flowchart LR
 | `out/jobs/<id>.json` | Job snapshot, rows, serialised roster | Lets a finished job survive a restart |
 | `out/identity/ledger-<slug>.json` | The identity ledger | Grows over time; self-heals duplicates on load |
 | `out/identity/seats-<slug>-<date>.json` | Raw seat snapshot per run | Makes past months reconstructable |
+| `out/identity/enterprise-teams-<slug>.json` | The local enterprise team list | Read back on later runs instead of re-querying; refresh explicitly |
 | `out/logs/app.log` | Every step from this process | Rotated at `LOG_MAX_BYTES`, `LOG_BACKUP_COUNT` kept |
 | `out/logs/jobs/<job_id>.log` | Every step of one run | Rotated too; the oldest are pruned past `LOG_JOB_KEEP` |
 
-`out/` is gitignored. **The ledger contains personal data** — names, emails, SAML NameIDs — so treat
-it with the same care as any HR-adjacent export.
+`out/` is gitignored. **The ledger contains personal data** — names, emails, SAML NameIDs — and so
+does the enterprise team list, which is a roster of who works with whom. Treat both with the same
+care as any HR-adjacent export.
 
 ---
 
@@ -664,6 +749,8 @@ The roster degrades one source at a time rather than all-or-nothing:
 | Consumed licences forbidden | Warning; identity enrichment is thinner |
 | Audit log forbidden (`read:audit_log` missing) | Warning; login history is dropped, roster still built |
 | Some audit actions readable, others not | The readable ones are applied; a warning names the gap |
+| Enterprise teams forbidden (classic `read:enterprise` missing) | Warning; the licence source falls back to the seat's own team, then the audit log, then blank |
+| Enterprise team list served from the local snapshot | Warning naming its capture date, so stale membership is never read as today's |
 | No roster at all | Warning explaining that zero-usage holders cannot be listed |
 | A day fails in per-day mode | That day is recorded as failed; the rest of the run continues |
 
@@ -679,9 +766,9 @@ after how many retries — is in `out/logs/jobs/<job_id>.log`.
 months but only 31 days at a time. For months where neither is available, the enterprise audit log
 carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled`, which can be walked
-backwards from today's roster. Those seat-lifecycle actions are deliberately **not** pulled — the
-audit source here resolves identity, not entitlement. Audit retention is 180 days either way, which
-is the argument for letting the seat snapshots accumulate now.
+backwards from today's roster. Only `cfb_seat_added` is pulled, and only to attribute a licence to an
+enterprise team — seat *history* is deliberately not reconstructed from these events. Audit retention
+is 180 days either way, which is the argument for letting the seat snapshots accumulate now.
 
 **Identity resolution has a 180-day horizon.** A login rewritten more than 180 days ago has no
 surviving audit event, so a very old usage report can still contain an unresolvable handle. The
@@ -713,6 +800,7 @@ individual sources rather than failing the run.
 | Usage + licence exports | `manage_billing:enterprise` | Enterprise → *Enterprise billing* (read) |
 | Copilot seats | `manage_billing:copilot` or `read:enterprise` | Enterprise → *Copilot Business* (read) |
 | Consumed licences | `read:enterprise` | Enterprise admin read |
-| Audit log (login history) | `read:audit_log` | Enterprise → *Audit log* (read) |
+| Audit log (login history, seat grants) | `read:audit_log` | Enterprise → *Audit log* (read) |
+| Enterprise teams (licence source) | `read:enterprise` | **Unsupported** — the endpoints reject fine-grained tokens |
 
 The token must belong to an enterprise owner or billing manager.

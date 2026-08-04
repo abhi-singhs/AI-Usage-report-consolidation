@@ -31,6 +31,9 @@ class FakeGitHub:
     license_rows_for: Callable[[str, str], list[dict[str, Any]]] | None = None
     seats_status: int = 200
     audit_status: int = 200
+    # Enterprise teams, keyed by slug: {"ent:platform": [{"login": "a", "id": 1}]}.
+    enterprise_teams: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    enterprise_teams_status: int = 200
     # Cap the page size the audit log serves, so cursor pagination can be exercised
     # without generating a hundred events.
     audit_page_size: int | None = None
@@ -102,6 +105,32 @@ class FakeGitHub:
                 headers=self._headers(),
                 json={"total_seats": len(self.seats), "seats": window},
             )
+
+        if "/teams" in path and request.method == "GET":
+            if self.enterprise_teams_status != 200:
+                return httpx.Response(
+                    self.enterprise_teams_status,
+                    headers=self._headers(),
+                    json={"message": "Forbidden"},
+                )
+            page = int(request.url.params.get("page", 1))
+            per_page = int(request.url.params.get("per_page", 100))
+            if path.endswith("/memberships"):
+                slug = path.rsplit("/teams/", 1)[-1].rsplit("/memberships", 1)[0]
+                members = self.enterprise_teams.get(slug, [])
+                window = members[(page - 1) * per_page : page * per_page]
+                return httpx.Response(200, headers=self._headers(), json=window)
+            teams = [
+                {
+                    "id": index,
+                    "name": slug.split(":", 1)[-1],
+                    "slug": slug,
+                    "url": f"https://api.github.com/enterprises/acme/teams/{slug}",
+                }
+                for index, slug in enumerate(sorted(self.enterprise_teams), start=1)
+            ]
+            window = teams[(page - 1) * per_page : page * per_page]
+            return httpx.Response(200, headers=self._headers(), json=window)
 
         if path.endswith("/consumed-licenses") and request.method == "GET":
             page = int(request.url.params.get("page", 1))

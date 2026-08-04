@@ -506,6 +506,42 @@ ACCOUNT_STATUSES = (
     ACCOUNT_STATUS_UNKNOWN,
 )
 
+# Where a licence came from: the organisation that was billed for the seat, or the
+# enterprise team it was granted through. Empty when no source could say.
+LICENSE_SOURCE_ORG = "organization"
+LICENSE_SOURCE_TEAM = "enterprise_team"
+LICENSE_SOURCE_UNKNOWN = ""
+
+LICENSE_SOURCE_TYPES = (
+    LICENSE_SOURCE_ORG,
+    LICENSE_SOURCE_TEAM,
+    LICENSE_SOURCE_UNKNOWN,
+)
+
+# How each kind of licence source is spelled in the single `assigned_by` column. The
+# prefix is what keeps one column readable *and* machine-sortable: "acme-eng" and
+# "Payments" say nothing on their own about which of the two things they name.
+LICENSE_SOURCE_PREFIXES = {
+    LICENSE_SOURCE_ORG: "org",
+    LICENSE_SOURCE_TEAM: "ent_team",
+}
+
+
+def assigned_by(source: Any, source_type: Any) -> str:
+    """One field naming what granted the licence: ``org:acme`` or ``ent_team:Payments``.
+
+    Empty when no source could say, rather than a bare name that leaves a reader guessing
+    which kind of thing it is. A person attributed to several enterprise teams gets each
+    one prefixed - ``ent_team:a; ent_team:b`` - so every value in the field parses the
+    same way.
+    """
+    prefix = LICENSE_SOURCE_PREFIXES.get(str(source_type or ""))
+    text = str(source or "").strip()
+    if not prefix or not text:
+        return ""
+    names = [name.strip() for name in text.split(";") if name.strip()]
+    return "; ".join(f"{prefix}:{name}" for name in names)
+
 
 def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
@@ -663,6 +699,12 @@ def user_report(
                 "display_name": logins_seen.get(key, key.split(":", 1)[-1]),
                 "identity_key": key,
                 "organizations": [],
+                "license_org": "",
+                "seat_assigning_team": "",
+                "enterprise_teams": [],
+                "license_source": "",
+                "license_source_type": "",
+                "license_source_origin": "",
                 "plan_type": None,
                 "seat_created_at": None,
                 "pending_cancellation_date": None,
@@ -750,6 +792,9 @@ def user_report(
             seated="copilot_seats" in seat_sources,
             audit_log_read=audit_log_read,
         )
+        base["assigned_by"] = assigned_by(
+            base.get("license_source"), base.get("license_source_type")
+        )
         return base
 
     for key, seat in seats.items():
@@ -805,6 +850,10 @@ def user_report(
             for value in ACCOUNT_STATUSES
         },
         "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
+        "license_source_counts": {
+            value: sum(1 for e in entries if (e.get("license_source_type") or "") == value)
+            for value in LICENSE_SOURCE_TYPES
+        },
         "credits": round(sum(e["credits"] for e in entries), 6),
         "users_active_beyond_licence": len(active_beyond_licence),
         "out_of_window_rows": out_of_window_rows,
@@ -862,6 +911,7 @@ USER_CSV_COLUMNS = (
     "unlicensed_active_days",
     "rows",
     "organizations",
+    "assigned_by",
     "plan_type",
     "seat_created_at",
     "pending_cancellation_date",

@@ -367,6 +367,41 @@ def test_users_endpoint_lists_zero_usage_licence_holders(roster_client):
     assert body["totals"]["seat_status_counts"]["active"] == 3
     assert body["totals"]["user_status_counts"] == {"active": 1, "inactive": 2}
     assert body["totals"]["account_status_counts"]["active"] == 3
+    # Every seat here was billed to an organisation, so that is the licence source.
+    assert by_login["ana"]["license_source"] == "acme"
+    assert by_login["ana"]["license_source_type"] == "organization"
+    assert by_login["ana"]["assigned_by"] == "org:acme"
+    assert body["totals"]["license_source_counts"] == {
+        "organization": 3,
+        "enterprise_team": 0,
+        "": 0,
+    }
+
+
+def test_a_licence_granted_by_an_enterprise_team_is_named_as_such(roster_client):
+    """A seat with no organisation, granted through an enterprise team the list knows."""
+    fake = roster_client.fake
+    fake.license_rows_for = lambda _s, _e: []
+    fake.seats = [
+        {
+            "assignee": {"login": "dee", "id": 4, "node_id": "U_4"},
+            "organization": None,
+            "plan_type": "enterprise",
+            "created_at": "2026-06-01T00:00:00Z",
+        }
+    ]
+    fake.enterprise_teams = {"ent:platform": [{"login": "dee", "id": 4}]}
+
+    job = start(roster_client)
+    wait_for(roster_client, job["id"])
+
+    body = roster_client.get(f"/api/jobs/{job['id']}/users").json()
+    dee = next(u for u in body["users"] if u["login"] == "dee")
+    assert dee["license_source"] == "platform"
+    assert dee["license_source_type"] == "enterprise_team"
+    assert dee["license_source_origin"] == "team_list"
+    assert dee["assigned_by"] == "ent_team:platform"
+    assert body["totals"]["license_source_counts"]["enterprise_team"] == 1
 
 
 def test_users_endpoint_filters_by_each_status(roster_client):
@@ -398,6 +433,7 @@ def test_users_csv_download(roster_client):
     assert "users.csv" in response.headers["content-disposition"]
     body = response.text
     assert body.startswith("display_name,login,user_id,seat_status,user_status,account_status")
+    assert "assigned_by" in body
     assert "bo,bo,2,active,inactive,active" in body
 
 

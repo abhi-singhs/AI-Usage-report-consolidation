@@ -167,6 +167,20 @@ def test_users_table_shows_idle_licence_holders(patched_roster, capsys):
     assert "bo" in out
 
 
+def test_users_table_says_where_each_licence_came_from(patched_roster, capsys):
+    assert cli.main([*BASE_ARGS, "--users"]) == 0
+    out = capsys.readouterr().out
+    assert "assigned by" in out
+    assert "org:acme" in out
+
+
+def test_the_enterprise_team_list_can_be_skipped(patched_roster, capsys):
+    """--no-enterprise-teams must not cost a request to the teams API."""
+    assert cli.main([*BASE_ARGS, "--users", "--no-enterprise-teams"]) == 0
+    capsys.readouterr()
+    assert not [url for _method, url in patched_roster.calls if "/teams" in url]
+
+
 def test_users_status_filters(patched_roster, capsys):
     assert (
         cli.main([*BASE_ARGS, "--users", "--user-status", "inactive", "--format", "json"]) == 0
@@ -195,6 +209,7 @@ def test_users_csv_output(patched_roster, capsys):
     assert cli.main([*BASE_ARGS, "--users", "--format", "csv"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("display_name,login,user_id,seat_status,user_status,account_status")
+    assert "organizations,assigned_by" in out
     assert "ana" in out and "bo" in out
 
 
