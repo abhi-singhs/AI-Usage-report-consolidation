@@ -298,12 +298,15 @@ async def test_zero_usage_licence_holders_appear_in_the_user_report():
     # All three licence holders are listed, not just the one with usage.
     assert set(by_login) == {"ana", "bo", "cy"}
     assert by_login["ana"]["credits"] == 20.0
-    assert by_login["ana"]["status"] == "licensed_active"
+    assert by_login["ana"]["seat_status"] == "active"
+    assert by_login["ana"]["user_status"] == "active"
     assert by_login["bo"]["credits"] == 0.0
-    assert by_login["bo"]["status"] == "licensed_idle"
-    assert by_login["cy"]["status"] == "licensed_idle"
+    assert by_login["bo"]["seat_status"] == "active"
+    assert by_login["bo"]["user_status"] == "inactive"
+    assert by_login["cy"]["user_status"] == "inactive"
     assert report["totals"]["licensed"] == 3
-    assert report["totals"]["licensed_idle"] == 2
+    assert report["totals"]["licensed_inactive"] == 2
+    assert report["totals"]["user_status_counts"] == {"active": 1, "inactive": 2}
 
 
 @pytest.mark.asyncio
@@ -347,7 +350,8 @@ async def test_usage_from_a_removed_user_resolves_back_to_a_person():
     assert orphan["display_name"] == "Dee Okafor"
     assert orphan["report_login"] == hashed
     assert orphan["identity_resolved"] is True
-    assert orphan["status"] == "usage_unlicensed"
+    assert orphan["seat_status"] == "none"
+    assert orphan["user_status"] == "active"
     assert report["totals"]["identities_resolved"] == 1
 
 
@@ -509,9 +513,11 @@ async def test_users_csv_lists_every_licence_holder():
     csv_text = agg.users_to_csv(agg.user_report(result.rows, result.schema, result.roster))
 
     lines = csv_text.strip().splitlines()
-    assert lines[0].startswith("display_name,login,user_id,status,licensed,credits")
+    assert lines[0].startswith(
+        "display_name,login,user_id,seat_status,user_status,account_status,licensed,credits"
+    )
     assert len(lines) == 4  # header + ana + bo + cy
-    assert any(line.startswith("bo,bo,,licensed_idle,True,0") for line in lines)
+    assert any(line.startswith("bo,bo,,revoked,inactive,unknown,True,0") for line in lines)
 
 
 def test_user_report_without_a_roster_still_lists_usage():
@@ -519,7 +525,9 @@ def test_user_report_without_a_roster_still_lists_usage():
     schema = agg.detect_schema(rows, list(rows[0]))
     report = agg.user_report(rows, schema, None)
     assert len(report["users"]) == 1
-    assert report["users"][0]["status"] == "usage_unlicensed"
+    assert report["users"][0]["seat_status"] == "none"
+    assert report["users"][0]["user_status"] == "active"
+    assert report["users"][0]["account_status"] == "unknown"
     assert report["roster"] is None
 
 
@@ -1171,7 +1179,10 @@ async def test_a_licence_held_in_the_window_survives_a_seat_re_added_later():
     ana = next(u for u in report["users"] if u["login"] == "ana")
 
     assert ana["licensed"] is True
-    assert ana["status"] == "licensed_active"
+    # The live seat is dated outside the window, so it never confers entitlement here and
+    # the record stands on the licence export alone: a licence held then, gone now.
+    assert ana["seat_status"] == "revoked"
+    assert ana["user_status"] == "active"
     assert "license_report" in ana["sources"]
     # The later seat's start date must not leak in as this window's entitlement.
     assert ana["seat_created_at"] is None
@@ -1324,3 +1335,186 @@ async def test_genuine_usage_without_a_licence_is_still_reported():
     assert ana["unlicensed_active_days"] == 1
     assert report["totals"]["users_active_beyond_licence"] == 1
     assert any("licence does not cover" in w for w in report["warnings"])
+
+
+# ----------------------------------------- seat, user and account statuses
+#
+# One `status` field used to answer three different questions at once, so it
+# could not say "licensed, scheduled to stop, and consuming nothing" - which is
+# the whole point of the report. The three are now derived independently.
+
+
+def _report_for(records, *, sources, start="2026-07-01", end="2026-07-31", rows=()):
+    """Run the join over a hand-built roster, so each rule can be isolated."""
+    from app.roster import Roster
+
+    roster = Roster(enterprise="acme", start_date=start, end_date=end, sources=list(sources))
+    for key, record in records.items():
+        record.identity_key = key
+        roster.seats[key] = record
+
+    rows = list(rows) or [
+        {"date": start, "organization": "acme", "user": "nobody", "ai_credits": "0"}
+    ]
+    schema = agg.detect_schema(rows, list(rows[0]))
+    report = agg.user_report(rows, schema, roster)
+    return {u["login"]: u for u in report["users"]}, report
+
+
+def test_a_seat_scheduled_to_stop_is_pending_cancellation_not_simply_licensed():
+    from app.config import today_utc
+    from app.roster import SeatRecord
+    from datetime import timedelta
+
+    future = (today_utc() + timedelta(days=45)).isoformat()
+    users, _ = _report_for(
+        {
+            "id:1": SeatRecord(
+                login="ana",
+                user_id=1,
+                licensed_days=31,
+                seat_created_at="2026-06-01T00:00:00Z",
+                pending_cancellation_date=future,
+                sources=["copilot_seats"],
+            )
+        },
+        sources=["copilot_seats"],
+    )
+
+    assert users["ana"]["seat_status"] == "pending_cancellation"
+    # Still a licence holder for the window, and still doing nothing with it.
+    assert users["ana"]["licensed"] is True
+    assert users["ana"]["user_status"] == "inactive"
+
+
+def test_a_pending_cancellation_beyond_the_window_is_both_pending_and_marked():
+    """The two axes are different questions and a past-month report shows both.
+
+    ``seat_status`` asks whether the cancellation is still ahead of today; the reported
+    column asks whether it falls inside the window being read.
+    """
+    from app.config import today_utc
+    from app.roster import SeatRecord
+    from datetime import timedelta
+
+    future = (today_utc() + timedelta(days=45)).isoformat()
+    users, _ = _report_for(
+        {
+            "id:1": SeatRecord(
+                login="ana",
+                user_id=1,
+                licensed_days=31,
+                seat_created_at="2026-06-01T00:00:00Z",
+                pending_cancellation_date=future,
+                sources=["copilot_seats"],
+            )
+        },
+        sources=["copilot_seats"],
+    )
+
+    assert users["ana"]["seat_status"] == "pending_cancellation"
+    assert users["ana"]["pending_cancellation_after_window"] is True
+    assert agg.format_pending_cancellation(users["ana"]) == f"{future} (after window)"
+
+
+def test_a_cancellation_that_has_already_passed_reads_as_revoked():
+    from app.roster import SeatRecord
+
+    users, _ = _report_for(
+        {
+            "id:1": SeatRecord(
+                login="ana",
+                user_id=1,
+                licensed_days=10,
+                seat_created_at="2026-06-01T00:00:00Z",
+                pending_cancellation_date="2026-07-10",
+                sources=["copilot_seats"],
+            )
+        },
+        sources=["copilot_seats"],
+    )
+
+    assert users["ana"]["seat_status"] == "revoked"
+
+
+def test_a_licence_holder_missing_from_the_live_seat_roster_reads_as_revoked():
+    """Evidenced by the export, absent from the seats API: the seat has gone since."""
+    from app.roster import SeatRecord
+
+    record = SeatRecord(login="ana", licensed_day_set={"2026-07-01"}, licensed_days=1,
+                        sources=["license_report"])
+
+    seen, _ = _report_for({"login:ana": record}, sources=["license_report", "copilot_seats"])
+    assert seen["ana"]["seat_status"] == "revoked"
+
+    # ...but only because the seat roster was actually read. Without it, absence from
+    # the seats API is no evidence at all, and guessing "revoked" would be a warning
+    # dressed up as a fact.
+    unread, _ = _report_for({"login:ana": record}, sources=["license_report"])
+    assert unread["ana"]["seat_status"] == "active"
+
+
+def test_a_roster_record_covering_none_of_the_window_reads_as_inactive():
+    from app.roster import SeatRecord
+
+    rows = [{"date": "2026-07-02", "organization": "acme", "user": "ana", "ai_credits": "7"}]
+    users, report = _report_for(
+        # In the roster, but with no licensed day inside the window.
+        {"login:ana": SeatRecord(login="ana", licensed_days=0, sources=["copilot_seats"])},
+        sources=["copilot_seats"],
+        rows=rows,
+    )
+
+    assert users["ana"]["seat_status"] == "inactive"
+    assert users["ana"]["licensed"] is False
+    # Distinct from "no licence record at all", which is what `none` means.
+    assert users["ana"]["user_status"] == "active"
+    assert report["totals"]["unlicensed_active"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_deprovisioned_account_holding_a_licence_is_reported_and_warned_about():
+    """A live seat billed to an account that no longer exists: the reclaim signal."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1), seat("bo", 2)],
+        audit_events=[
+            identity_event("external_identity.provision", login="ana", user_id=1),
+            identity_event("external_identity.deprovision", login="bo", user_id=2),
+        ],
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    by_login = {u["login"]: u for u in report["users"]}
+
+    assert by_login["ana"]["account_status"] == "active"
+    assert by_login["bo"]["account_status"] == "deprovisioned"
+    assert by_login["bo"]["seat_status"] == "active"
+    assert report["totals"]["licensed_deprovisioned"] == 1
+    assert report["totals"]["account_status_counts"] == {
+        "active": 1,
+        "deprovisioned": 1,
+        "unknown": 0,
+    }
+    assert any("account was deprovisioned" in w for w in report["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
+    """Missing read:audit_log must not be reported as "everyone is still here"."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_status=403,
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+
+    assert {u["account_status"] for u in report["users"]} == {"unknown"}
+    assert report["totals"]["licensed_deprovisioned"] == 0

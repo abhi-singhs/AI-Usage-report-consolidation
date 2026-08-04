@@ -161,12 +161,29 @@
     <div class="totals" id="user-totals"></div>
 
     <div class="viewbar">
-      <label>Show
+      <label>Licence
+        <select id="seat-status">
+          <option value="">Any</option>
+          <option value="active">Licensed</option>
+          <option value="pending_cancellation">Pending cancellation</option>
+          <option value="revoked">Revoked</option>
+          <option value="inactive">Not licensed this window</option>
+          <option value="none">No licence</option>
+        </select>
+      </label>
+      <label>Usage
         <select id="user-status">
-          <option value="">All users</option>
-          <option value="licensed_idle">Licensed, zero usage</option>
-          <option value="licensed_active">Licensed and active</option>
-          <option value="usage_unlicensed">Usage with no licence</option>
+          <option value="">Any</option>
+          <option value="active">Used credits</option>
+          <option value="inactive">Zero usage</option>
+        </select>
+      </label>
+      <label>Account
+        <select id="account-status">
+          <option value="">Any</option>
+          <option value="active">Active</option>
+          <option value="deprovisioned">Deprovisioned</option>
+          <option value="unknown">Unknown</option>
         </select>
       </label>
       <label>Search

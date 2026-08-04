@@ -75,7 +75,7 @@ flowchart TD
     LED --> RST[Roster: SeatRecord per person]
     REP --> JOIN[aggregate.user_report]
     RST --> JOIN
-    JOIN --> OUT[licensed_active / licensed_idle / usage_unlicensed]
+    JOIN --> OUT[seat_status x user_status x account_status]
 ```
 
 ---
@@ -451,13 +451,61 @@ active days and every detected measure accumulate per key.
 **Step 2 — emit one entry per roster seat**, attaching its usage bucket if there is one, then emit
 any usage bucket with no matching seat.
 
-**Step 3 — classify.**
+**Step 3 — classify, on three axes rather than one.** A single `status` field used to answer three
+different questions at once, so it could not express the combination that matters most: a licence
+that is scheduled to stop, held by someone consuming nothing. The three are now derived
+independently.
 
-| Status | Meaning | Why it matters |
+`seat_status` — **what happened to the licence:**
+
+| Value | Meaning | Rule |
 | --- | --- | --- |
-| `licensed_active` | Held a licence, consumed credits | Normal |
-| `licensed_idle` | **Held a licence, consumed nothing** | The users the raw report cannot show — the reclaim list |
-| `usage_unlicensed` | Consumed credits, no licence row | Removed mid-cycle, or a roster source was unavailable |
+| `active` | Held for the window, nothing scheduled | Licensed, no cancellation date, and either on the live seat roster or the seat roster was never read |
+| `pending_cancellation` | Held, but scheduled to stop | Licensed, with a `pending_cancellation_date` still in the future |
+| `revoked` | Licensed then, gone now | A cancellation date that has already passed, **or** a person the live seat roster no longer carries |
+| `inactive` | A roster record covering no day of the window | In `roster.seats` but `licensed_days == 0` |
+| `none` | No licence record at all | Usage with nothing on the entitlement side |
+
+`revoked` is deliberately *not* inferred from a licence-export day set that stops early: a partial
+export would be indistinguishable from a real revocation. A licence that lapsed mid-window shows up
+instead as `unlicensed_active_days`, wherever the person kept spending after it.
+
+`pending_cancellation` and `pending_cancellation_after_window` measure the same date against two
+different axes and are not interchangeable. `seat_status` asks whether the cancellation is still
+ahead of *today* — the question "is this seat still going to stop"; the reported column asks whether
+it falls inside the *reported window* — the question "does this date belong to the month I am
+reading". A July report run in August routinely shows both: `pending_cancellation`, dated
+`2026-08-31 (after window)`.
+
+The "not on the live seat roster" half of `revoked` needs `roster.sources` as well as the record —
+absence is only evidence when the seats API was actually read. When it was not, the entry stays
+`active` rather than claiming a revocation nobody checked.
+
+`user_status` — **what the person did in the window:**
+
+| Value | Meaning |
+| --- | --- |
+| `active` | Consumed credits |
+| `inactive` | Consumed nothing — with a licence, this is the reclaim list |
+
+`account_status` — **whether the account still exists**, from `identity.active`, which the audit
+log sets from `external_identity.provision` / `external_identity.deprovision`:
+
+| Value | Meaning |
+| --- | --- |
+| `active` | Provisioned in the IdP |
+| `deprovisioned` | The person has left, or their access was removed |
+| `unknown` | No audit evidence either way, including when the audit log could not be read |
+
+`unknown` rather than an optimistic `active` is the point: reading the audit log needs
+`read:audit_log`, a different scope from the billing permission the rest of the tool runs on, and it
+degrades to a warning when refused. Presenting an unverified account as active would turn a missing
+scope into a silent claim that someone is still with the organisation. The same applies past the
+audit lookback window — someone deprovisioned before it opened reads as `unknown`, not `active`.
+
+`account_status: deprovisioned` alongside `seat_status: active` is the sharpest finding the tool can
+produce — a live, billed seat belonging to an account that no longer exists — so it gets its own
+total and its own warning.
 
 "Held a licence" means *during the reported window*, not *today*: a roster record only counts as
 licensed if it covers at least one day of the window (`licensed_days > 0`), and a record that
@@ -474,8 +522,9 @@ actually said), `identity_resolved` (whether that differed from the canonical lo
 `saml_name_id`, `scim_external_id` — so a row shown under a different name than the report used can
 be audited rather than taken on faith.
 
-Totals include `licensed`, `licensed_active`, `licensed_idle`, `usage_unlicensed` and
-`identities_resolved`.
+Totals include `licensed`, `licensed_active`, `licensed_inactive`, `unlicensed_active`,
+`licensed_deprovisioned` and `identities_resolved`, plus a full breakdown per axis in
+`seat_status_counts`, `user_status_counts` and `account_status_counts`.
 
 ### Reconciliation
 
@@ -503,7 +552,7 @@ symptom of the one ambiguity the ledger refuses to guess at.
 | `GET` | `/api/jobs/{id}/events` | SSE progress stream |
 | `POST` | `/api/jobs/{id}/cancel` | Cancel mid-flight |
 | `GET` | `/api/jobs/{id}/result` | Per-day rollup (`group_by`, `filter_<column>`) |
-| `GET` | `/api/jobs/{id}/users` | **Licence roster joined onto usage** (`status=licensed_idle,…`) |
+| `GET` | `/api/jobs/{id}/users` | **Licence roster joined onto usage** (`seat_status=`, `user_status=`, `account_status=`) |
 | `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true`, `view=users` |
 
 ### CLI
@@ -514,7 +563,11 @@ python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 --users
 
 # just the wasted licences, as CSV
 python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
-  --users --status licensed_idle --format csv --out out/idle.csv
+  --users --user-status inactive --format csv --out out/idle.csv
+
+# seats still billed to accounts that have gone
+python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
+  --users --account-status deprovisioned
 ```
 
 Progress goes to stderr and data to stdout. Exit codes: `0` success, `1` API/report failure,
@@ -523,8 +576,8 @@ Progress goes to stderr and data to stdout. Exit codes: `0` success, `1` API/rep
 ### UI
 
 A dependency-free page: month picker, live SSE progress with a rate-limit meter, per-day chart and
-table with group-by, and a **Licence holders** tab with a status filter and a search box that also
-matches SCIM IDs and former logins.
+table with group-by, and a **Licence holders** tab with independent licence, usage and account
+filters plus a search box that also matches SCIM IDs and former logins.
 
 ---
 
