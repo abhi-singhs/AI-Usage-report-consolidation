@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import sys
 import time
+from datetime import date
 
 import pytest
 
@@ -1040,7 +1041,8 @@ async def test_an_undated_window_keeps_every_seat():
 #
 # The seats API answers "who is billed right now", and its pending cancellation
 # is the end of the *current* billing cycle - the last day of this month. Read
-# against a past window it looked like a licence that ended inside that window.
+# against a past window it looked like a licence that ended inside that window,
+# so the reported date is the end of the month the window itself is about.
 
 
 def cancellation_cell(report, login: str) -> str:
@@ -1050,7 +1052,7 @@ def cancellation_cell(report, login: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_cancellation_after_the_window_is_marked_as_such():
+async def test_a_cancellation_is_reported_at_the_end_of_the_windows_month():
     result = await roster_for(
         [seat("ana", 1, pending_cancellation_date="2026-08-31T00:00:00Z")],
         license_rows_for=lambda _s, _e: [],
@@ -1058,17 +1060,19 @@ async def test_a_cancellation_after_the_window_is_marked_as_such():
     report = agg.user_report(result.rows, result.schema, result.roster)
     ana = next(u for u in report["users"] if u["login"] == "ana")
 
-    # Stored as a plain date, reported as a date that belongs to another window.
+    # The raw date is kept as data; the reported one belongs to the window.
     assert ana["pending_cancellation_date"] == "2026-08-31"
+    assert ana["pending_cancellation_cycle_end"] == "2026-07-31"
     assert ana["pending_cancellation_after_window"] is True
-    assert cancellation_cell(report, "ana") == "2026-08-31 (after window)"
-    assert "2026-08-31 (after window)" in agg.users_to_csv(report)
+    assert cancellation_cell(report, "ana") == "2026-07-31"
+    assert "after window" not in agg.users_to_csv(report)
     # A cancellation beyond the window takes nothing away from it.
     assert ana["licensed_days"] == 3
 
 
 @pytest.mark.asyncio
-async def test_a_cancellation_inside_the_window_is_reported_plainly():
+async def test_a_cancellation_inside_the_window_is_reported_at_the_same_month_end():
+    """One rule, not two: the column always names the billing month, not the day."""
     result = await roster_for(
         [seat("ana", 1, pending_cancellation_date="2026-07-02T00:00:00Z")],
         license_rows_for=lambda _s, _e: [],
@@ -1077,11 +1081,27 @@ async def test_a_cancellation_inside_the_window_is_reported_plainly():
     ana = next(u for u in report["users"] if u["login"] == "ana")
 
     assert ana["pending_cancellation_date"] == "2026-07-02"
+    assert ana["pending_cancellation_cycle_end"] == "2026-07-31"
     assert ana["pending_cancellation_after_window"] is False
-    assert cancellation_cell(report, "ana") == "2026-07-02"
-    assert "after window" not in agg.users_to_csv(report)
-    # 1 and 2 July, then the seat stops.
+    assert cancellation_cell(report, "ana") == "2026-07-31"
+    # Reported, not recounted: 1 and 2 July, then the seat stops.
     assert ana["licensed_days"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_window_spanning_months_reports_the_month_it_opens_in():
+    """The first month a window covers is the billing cycle the report is about."""
+    result = await roster_for(
+        [seat("ana", 1, pending_cancellation_date="2026-08-31T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+    result.roster.start_date = "2026-06-15"
+    result.roster.end_date = "2026-08-10"
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["pending_cancellation_cycle_end"] == "2026-06-30"
+    assert cancellation_cell(report, "ana") == "2026-06-30"
 
 
 @pytest.mark.asyncio
@@ -1091,14 +1111,41 @@ async def test_a_seat_with_no_cancellation_leaves_the_column_empty():
     ana = next(u for u in report["users"] if u["login"] == "ana")
 
     assert ana["pending_cancellation_date"] is None
+    assert ana["pending_cancellation_cycle_end"] is None
     assert ana["pending_cancellation_after_window"] is False
     assert cancellation_cell(report, "ana") == ""
 
 
-def test_an_unparseable_cancellation_is_passed_through_unmarked():
-    """Degrade rather than guess: an unrecognised value is neither dated nor marked."""
+@pytest.mark.asyncio
+async def test_an_unparseable_cancellation_is_never_turned_into_a_month_end():
+    """Degrade rather than guess: a date nobody could read names no billing month."""
+    result = await roster_for(
+        [seat("ana", 1, pending_cancellation_date="soon")],
+        license_rows_for=lambda _s, _e: [],
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["pending_cancellation_date"] == "soon"
+    assert ana["pending_cancellation_cycle_end"] is None
+    assert cancellation_cell(report, "ana") == "soon"
+
+
+def test_the_cancellation_cell_falls_back_to_the_raw_date():
+    """No window means no billing month to report, so the API's own date stands."""
     assert agg.format_pending_cancellation({"pending_cancellation_date": "soon"}) == "soon"
+    assert (
+        agg.format_pending_cancellation({"pending_cancellation_date": "2026-08-31"})
+        == "2026-08-31"
+    )
     assert agg.format_pending_cancellation({}) == ""
+
+
+def test_month_end_covers_short_months_and_the_december_wrap():
+    assert agg.month_end(date(2026, 7, 1)) == date(2026, 7, 31)
+    assert agg.month_end(date(2026, 2, 15)) == date(2026, 2, 28)
+    assert agg.month_end(date(2024, 2, 15)) == date(2024, 2, 29)
+    assert agg.month_end(date(2026, 12, 3)) == date(2026, 12, 31)
 
 
 def test_a_user_with_no_roster_record_has_no_cancellation():
@@ -1109,6 +1156,7 @@ def test_a_user_with_no_roster_record_has_no_cancellation():
 
     ana = next(u for u in report["users"] if u["login"] == "ana")
     assert ana["pending_cancellation_date"] is None
+    assert ana["pending_cancellation_cycle_end"] is None
     assert ana["pending_cancellation_after_window"] is False
 
 
@@ -1390,11 +1438,11 @@ def test_a_seat_scheduled_to_stop_is_pending_cancellation_not_simply_licensed():
     assert users["ana"]["user_status"] == "inactive"
 
 
-def test_a_pending_cancellation_beyond_the_window_is_both_pending_and_marked():
+def test_a_pending_cancellation_beyond_the_window_is_pending_and_reported_in_window():
     """The two axes are different questions and a past-month report shows both.
 
-    ``seat_status`` asks whether the cancellation is still ahead of today; the reported
-    column asks whether it falls inside the window being read.
+    ``seat_status`` asks whether the cancellation is still ahead of today - from the raw
+    seats-API date - while the reported column names the billing month being read.
     """
     from app.config import today_utc
     from app.roster import SeatRecord
@@ -1416,8 +1464,9 @@ def test_a_pending_cancellation_beyond_the_window_is_both_pending_and_marked():
     )
 
     assert users["ana"]["seat_status"] == "pending_cancellation"
+    assert users["ana"]["pending_cancellation_date"] == future
     assert users["ana"]["pending_cancellation_after_window"] is True
-    assert agg.format_pending_cancellation(users["ana"]) == f"{future} (after window)"
+    assert agg.format_pending_cancellation(users["ana"]) == "2026-07-31"
 
 
 def test_a_cancellation_that_has_already_passed_reads_as_revoked():

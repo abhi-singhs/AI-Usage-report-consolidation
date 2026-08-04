@@ -166,6 +166,18 @@ def to_date(value: Any) -> date | None:
     return None
 
 
+def month_end(day: date) -> date:
+    """The last day of the month a date falls in.
+
+    Copilot billing is monthly, so a cancellation always lands on one of these. Written
+    as "first of the next month, minus a day" so February and leap years need no table.
+    """
+    first_of_next = (
+        date(day.year + 1, 1, 1) if day.month == 12 else date(day.year, day.month + 1, 1)
+    )
+    return first_of_next - timedelta(days=1)
+
+
 @dataclass
 class Schema:
     """What we worked out about the shape of the report."""
@@ -748,6 +760,16 @@ def user_report(
         base["pending_cancellation_after_window"] = bool(
             cancellation is not None and window_end is not None and cancellation > window_end
         )
+        # A cancellation takes effect at the end of a billing month, so the date this
+        # report should name is the end of the month the *window* is about - the first
+        # one it covers - rather than whichever cycle happened to be current when the
+        # seats API was read. Reporting only: the arithmetic below, `seat_status` and
+        # the roster's own clamping all keep reading the raw date.
+        base["pending_cancellation_cycle_end"] = (
+            month_end(window_start).isoformat()
+            if cancellation is not None and window_start is not None
+            else None
+        )
 
         licensed = seat is not None
         if licensed and window_known and not to_number(base.get("licensed_days")):
@@ -925,17 +947,16 @@ USER_CSV_COLUMNS = (
 
 
 def format_pending_cancellation(user: Mapping[str, Any]) -> str:
-    """The one cancellation cell, marked when the seat ends after the reported window.
+    """The one cancellation cell: the end of the reported window's billing month.
 
     ``/copilot/billing/seats`` is a snapshot of today, and its pending cancellation is the
-    end of the current billing cycle. Printing that bare against a past month reads as a
-    licence that ended inside it, so the suffix says which window the date belongs to.
+    end of whichever billing cycle is current now. Printing that bare against a past month
+    reads as a licence that ended inside it, so the reported date is the end of the month
+    the window is about. Anything the run could not date - an unrecognised value, or a
+    window that never parsed - falls back to what the API said rather than inventing a day.
     """
-    value = user.get("pending_cancellation_date")
-    if value in (None, ""):
-        return ""
-    text = str(value)
-    return f"{text} (after window)" if user.get("pending_cancellation_after_window") else text
+    value = user.get("pending_cancellation_cycle_end") or user.get("pending_cancellation_date")
+    return "" if value in (None, "") else str(value)
 
 
 def users_to_csv(result: Mapping[str, Any]) -> str:
