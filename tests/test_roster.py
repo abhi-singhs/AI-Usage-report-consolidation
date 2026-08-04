@@ -1025,6 +1025,82 @@ async def test_an_undated_window_keeps_every_seat():
     assert _seat_covers_window(late, *WINDOW) is False
 
 
+# ------------------------------------------------------ pending cancellation
+#
+# The seats API answers "who is billed right now", and its pending cancellation
+# is the end of the *current* billing cycle - the last day of this month. Read
+# against a past window it looked like a licence that ended inside that window.
+
+
+def cancellation_cell(report, login: str) -> str:
+    """The one cancellation column, as the CSV and the browser table render it."""
+    user = next(u for u in report["users"] if u["login"] == login)
+    return agg.format_pending_cancellation(user)
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_after_the_window_is_marked_as_such():
+    result = await roster_for(
+        [seat("ana", 1, pending_cancellation_date="2026-08-31T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    # Stored as a plain date, reported as a date that belongs to another window.
+    assert ana["pending_cancellation_date"] == "2026-08-31"
+    assert ana["pending_cancellation_after_window"] is True
+    assert cancellation_cell(report, "ana") == "2026-08-31 (after window)"
+    assert "2026-08-31 (after window)" in agg.users_to_csv(report)
+    # A cancellation beyond the window takes nothing away from it.
+    assert ana["licensed_days"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_inside_the_window_is_reported_plainly():
+    result = await roster_for(
+        [seat("ana", 1, pending_cancellation_date="2026-07-02T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["pending_cancellation_date"] == "2026-07-02"
+    assert ana["pending_cancellation_after_window"] is False
+    assert cancellation_cell(report, "ana") == "2026-07-02"
+    assert "after window" not in agg.users_to_csv(report)
+    # 1 and 2 July, then the seat stops.
+    assert ana["licensed_days"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_seat_with_no_cancellation_leaves_the_column_empty():
+    result = await roster_for([seat("ana", 1)], license_rows_for=lambda _s, _e: [])
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["pending_cancellation_date"] is None
+    assert ana["pending_cancellation_after_window"] is False
+    assert cancellation_cell(report, "ana") == ""
+
+
+def test_an_unparseable_cancellation_is_passed_through_unmarked():
+    """Degrade rather than guess: an unrecognised value is neither dated nor marked."""
+    assert agg.format_pending_cancellation({"pending_cancellation_date": "soon"}) == "soon"
+    assert agg.format_pending_cancellation({}) == ""
+
+
+def test_a_user_with_no_roster_record_has_no_cancellation():
+    """The usage_unlicensed branch builds its own base dict and must carry the flag."""
+    rows = usage_rows("", "")
+    schema = agg.detect_schema(rows, list(rows[0]))
+    report = agg.user_report(rows, schema, None)
+
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+    assert ana["pending_cancellation_date"] is None
+    assert ana["pending_cancellation_after_window"] is False
+
+
 # ------------------------------------------------------ ledger key round-trip
 #
 # Roster.reconcile and user_report both look an identity up by its own

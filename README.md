@@ -189,6 +189,12 @@ Each user then gets a status:
 | `licensed_idle` | **Held a licence and consumed nothing** — the users missing from the raw report |
 | `usage_unlicensed` | Consumed credits with no licence row: removed mid-cycle, or the licence source was unavailable |
 
+The seats API reports a pending cancellation as the end of the **current billing cycle** — for
+monthly billing, the last day of the month you run the report in. Against a past window that date
+belongs to a different month, so the licence-end column marks it: `2026-08-31 (after window)`. A
+cancellation that genuinely falls inside the window is shown plainly. Either way it never changes
+`licensed_days`, which is always clamped to the window.
+
 A raw seat snapshot is written to `out/identity/seats-<enterprise>-<date>.json` on every run.
 The seats API is a point-in-time view, so these snapshots are what let you reconstruct a roster
 for a month you did not have the tool running. If you need to backfill further, the enterprise
