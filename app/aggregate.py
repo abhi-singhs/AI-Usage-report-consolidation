@@ -511,18 +511,26 @@ def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
 
 
-def _account_status(active: bool | None) -> str:
+def _account_status(active: bool | None, *, seated: bool, audit_log_read: bool) -> str:
     """Account lifecycle, from the audit log's provision/deprovision events.
 
-    ``unknown`` rather than ``active`` is the honest default. Reading the audit log needs
-    ``read:audit_log``, a different scope from the billing permission the rest of the tool
-    runs on, and it degrades to a warning when refused - so presenting an unverified
-    account as active would turn a missing scope into a silent claim that someone is
-    still with the organisation.
+    Those events only fire when somebody is provisioned or deprovisioned, and the audit
+    log is only queried back as far as ``AUDIT_LOOKBACK_DAYS``, so long-standing users
+    generate no event at all. Holding a live Copilot seat is the standing evidence that
+    fills the gap: the seats API resolved an assignee for them today, so the account
+    exists. A positive deprovision event still wins - that pairing, a live seat billed to
+    an account that has gone, is the whole point of reporting this.
+
+    ``unknown`` is kept for anyone with neither kind of evidence, and for every user when
+    the audit log could not be read at all. Reading it needs ``read:audit_log``, a
+    different scope from the billing permission the rest of the tool runs on, and a silent
+    ``active`` there would turn a missing scope into a claim that nobody has left.
     """
-    if active is None:
-        return ACCOUNT_STATUS_UNKNOWN
-    return ACCOUNT_STATUS_ACTIVE if active else ACCOUNT_STATUS_DEPROVISIONED
+    if active is not None:
+        return ACCOUNT_STATUS_ACTIVE if active else ACCOUNT_STATUS_DEPROVISIONED
+    if seated and audit_log_read:
+        return ACCOUNT_STATUS_ACTIVE
+    return ACCOUNT_STATUS_UNKNOWN
 
 
 def _seat_status(seat: Any | None, licensed: bool, *, seat_roster_read: bool) -> str:
@@ -596,7 +604,9 @@ def user_report(
     seats: Mapping[str, Any] = getattr(roster, "seats", {}) or {}
     # Tells "not on the live seat roster" apart from "the live seat roster was never
     # read", which is the difference between a revoked seat and no evidence either way.
-    seat_roster_read = "copilot_seats" in list(getattr(roster, "sources", None) or [])
+    roster_sources = list(getattr(roster, "sources", None) or [])
+    seat_roster_read = "copilot_seats" in roster_sources
+    audit_log_read = "audit_log" in roster_sources
 
     # Roster membership alone is not entitlement. A record only proves the person held a
     # licence *in this window* if it covers at least one day of it, and that is only a
@@ -724,9 +734,14 @@ def user_report(
         # Working evidence, not a reported column: at enterprise scale this is a list per
         # user per day and it has already been reduced to the numbers above.
         base.pop("licensed_day_set", None)
+        seat_sources = list(getattr(seat, "sources", None) or [])
         base["seat_status"] = _seat_status(seat, licensed, seat_roster_read=seat_roster_read)
         base["user_status"] = USER_STATUS_ACTIVE if credits else USER_STATUS_INACTIVE
-        base["account_status"] = _account_status(base.get("account_active"))
+        base["account_status"] = _account_status(
+            base.get("account_active"),
+            seated="copilot_seats" in seat_sources,
+            audit_log_read=audit_log_read,
+        )
         return base
 
     for key, seat in seats.items():

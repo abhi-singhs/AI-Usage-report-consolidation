@@ -476,15 +476,21 @@ log sets from `external_identity.provision` / `external_identity.deprovision`:
 
 | Value | Meaning |
 | --- | --- |
-| `active` | Provisioned in the IdP |
+| `active` | Provisioned in the IdP, **or** holding a live Copilot seat with no deprovision on record |
 | `deprovisioned` | The person has left, or their access was removed |
-| `unknown` | No audit evidence either way, including when the audit log could not be read |
+| `unknown` | No evidence either way, including when the audit log could not be read |
 
-`unknown` rather than an optimistic `active` is the point: reading the audit log needs
-`read:audit_log`, a different scope from the billing permission the rest of the tool runs on, and it
-degrades to a warning when refused. Presenting an unverified account as active would turn a missing
-scope into a silent claim that someone is still with the organisation. The same applies past the
-audit lookback window — someone deprovisioned before it opened reads as `unknown`, not `active`.
+Those events only fire at provision and deprovision time, and the audit log is only read back as
+far as `AUDIT_LOOKBACK_DAYS`, so everybody who joined before that generates nothing at all. Holding
+a live seat is the standing evidence that fills the gap: the seats API resolved an assignee for them
+today, so the account exists. A positive deprovision event still wins over it — that pairing, a live
+seat billed to an account that has gone, is the whole reason the column is here.
+
+`unknown` remains for anyone with neither kind of evidence, and for *every* user when the audit log
+could not be read at all. Reading it needs `read:audit_log`, a different scope from the billing
+permission the rest of the tool runs on, and it degrades to a warning when refused. With nothing
+able to contradict it, a live seat proves nothing, and a silent `active` there would turn a missing
+scope into a claim that nobody has left.
 
 `account_status: deprovisioned` alongside `seat_status: active` is the sharpest finding the tool can
 produce — a live, billed seat belonging to an account that no longer exists — so it gets its own

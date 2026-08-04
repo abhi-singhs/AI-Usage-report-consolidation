@@ -1397,8 +1397,61 @@ async def test_a_deprovisioned_account_holding_a_licence_is_reported_and_warned_
 
 
 @pytest.mark.asyncio
+async def test_a_long_standing_seat_holder_counts_as_an_active_account():
+    """No provision event inside the lookback, but a live seat says the account exists.
+
+    external_identity events only fire at provision and deprovision time, and the audit
+    log is only read back as far as AUDIT_LOOKBACK_DAYS, so everyone who joined before
+    that generates nothing. Reporting the whole long-standing population as `unknown`
+    made the column useless for exactly the people it needed to describe.
+    """
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_events=[],  # readable, and quiet
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    by_login = {u["login"]: u for u in report["users"]}
+
+    assert by_login["ana"]["seat_status"] == "active"
+    assert by_login["ana"]["account_status"] == "active"
+    # bo is in the licence export only, so there is no standing seat to infer from.
+    assert by_login["bo"]["seat_status"] == "revoked"
+    assert by_login["bo"]["account_status"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_a_deprovision_event_beats_a_live_seat():
+    """The seat-holder inference must never bury the finding it exists to surface."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1), seat("bo", 2)],
+        audit_events=[identity_event("external_identity.deprovision", login="bo", user_id=2)],
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    by_login = {u["login"]: u for u in report["users"]}
+
+    assert by_login["bo"]["seat_status"] == "active"
+    assert by_login["bo"]["account_status"] == "deprovisioned"
+    assert report["totals"]["licensed_deprovisioned"] == 1
+
+
+@pytest.mark.asyncio
 async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
-    """Missing read:audit_log must not be reported as "everyone is still here"."""
+    """Missing read:audit_log must not be reported as "everyone is still here".
+
+    A live seat is only evidence of an existing account when something could have told
+    us otherwise. With the audit log refused outright, nothing could, so holding a seat
+    proves nothing and the honest answer is unknown.
+    """
     api = FakeGitHub(
         rows_for=usage_rows,
         license_rows_for=licence_rows,
@@ -1412,3 +1465,4 @@ async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
 
     assert {u["account_status"] for u in report["users"]} == {"unknown"}
     assert report["totals"]["licensed_deprovisioned"] == 0
+    assert any("read:audit_log" in w for w in result.warnings)
