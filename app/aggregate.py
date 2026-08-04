@@ -699,6 +699,14 @@ def user_report(
             report_login and report_login != base.get("login")
         )
 
+        # The live seat roster reports the end of the *current* billing cycle, so for any
+        # window that is not the current month the cancellation names a day beyond it.
+        # Flagged rather than hidden: the seat really is scheduled to end, just not here.
+        cancellation = to_date(base.get("pending_cancellation_date"))
+        base["pending_cancellation_after_window"] = bool(
+            cancellation is not None and window_end is not None and cancellation > window_end
+        )
+
         licensed = seat is not None
         if licensed and window_known and not to_number(base.get("licensed_days")):
             # In the roster but covering none of the window: a seat that was assigned
@@ -866,6 +874,20 @@ USER_CSV_COLUMNS = (
 )
 
 
+def format_pending_cancellation(user: Mapping[str, Any]) -> str:
+    """The one cancellation cell, marked when the seat ends after the reported window.
+
+    ``/copilot/billing/seats`` is a snapshot of today, and its pending cancellation is the
+    end of the current billing cycle. Printing that bare against a past month reads as a
+    licence that ended inside it, so the suffix says which window the date belongs to.
+    """
+    value = user.get("pending_cancellation_date")
+    if value in (None, ""):
+        return ""
+    text = str(value)
+    return f"{text} (after window)" if user.get("pending_cancellation_after_window") else text
+
+
 def users_to_csv(result: Mapping[str, Any]) -> str:
     """The per-user roster join as CSV."""
     buffer = io.StringIO()
@@ -874,6 +896,9 @@ def users_to_csv(result: Mapping[str, Any]) -> str:
     for user in result.get("users") or []:
         cells = []
         for column in USER_CSV_COLUMNS:
+            if column == "pending_cancellation_date":
+                cells.append(format_pending_cancellation(user))
+                continue
             value = user.get(column)
             cells.append("; ".join(str(v) for v in value) if isinstance(value, list) else value)
         writer.writerow(cells)

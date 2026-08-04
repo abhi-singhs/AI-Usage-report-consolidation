@@ -275,6 +275,16 @@ last  = min(window_end,   pending_cancellation_date or window_end)
 days  = max(0, (last - first).days + 1)
 ```
 
+**Pending cancellation is a billing-cycle boundary, not a window event.** A seat marked for
+cancellation reports the end of the *current* billing cycle — for monthly billing, the last day of
+the month the report is run in. So a report for a past month would otherwise print `2026-08-31`
+against July and read as a licence that ended inside it. The date is stored as a plain date (the API
+returns a timestamp) and carried in one column, `pending_cancellation_date`; the per-user report adds
+`pending_cancellation_after_window` when it falls beyond `window_end`, and the users CSV and the
+browser table render that as `2026-08-31 (after window)`. The arithmetic above is unaffected — the
+`min` already clamped it — so this changes what is *reported*, never what is counted. JSON consumers
+keep the plain ISO date plus the boolean.
+
 Every run also writes a raw snapshot to `out/identity/seats-<slug>-<date>.json`. The seats API is a
 point-in-time view with no history, so these snapshots are what make past months reconstructable
 later.
@@ -459,6 +469,13 @@ independently.
 `revoked` is deliberately *not* inferred from a licence-export day set that stops early: a partial
 export would be indistinguishable from a real revocation. A licence that lapsed mid-window shows up
 instead as `unlicensed_active_days`, wherever the person kept spending after it.
+
+`pending_cancellation` and `pending_cancellation_after_window` measure the same date against two
+different axes and are not interchangeable. `seat_status` asks whether the cancellation is still
+ahead of *today* — the question "is this seat still going to stop"; the reported column asks whether
+it falls inside the *reported window* — the question "does this date belong to the month I am
+reading". A July report run in August routinely shows both: `pending_cancellation`, dated
+`2026-08-31 (after window)`.
 
 The "not on the live seat roster" half of `revoked` needs `roster.sources` as well as the record —
 absence is only evidence when the seats API was actually read. When it was not, the entry stays
