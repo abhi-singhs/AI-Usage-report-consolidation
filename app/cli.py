@@ -65,6 +65,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip the licence roster (usage-only, the old behaviour)",
     )
+    parser.add_argument(
+        "--no-enterprise-teams",
+        action="store_true",
+        help="Skip the enterprise team list, leaving team-granted licences unattributed",
+    )
+    parser.add_argument(
+        "--refresh-enterprise-teams",
+        action="store_true",
+        help="Re-read the enterprise team list from the API instead of the local copy",
+    )
     parser.add_argument("--out", "-o", help="Write output to this file instead of stdout")
     parser.add_argument("--raw", action="store_true", help="Emit raw rows instead of the rollup")
     parser.add_argument("--token", help="GitHub token (defaults to GITHUB_TOKEN / .env)")
@@ -150,7 +160,7 @@ def _merge_warnings(*groups: Any) -> list[str]:
 def render_users_table(result: dict[str, Any]) -> str:
     header = [
         "user", "login", "seat", "usage", "account", "credits", "lic.days", "active days",
-        "unlic.days", "org",
+        "unlic.days", "org", "licence from",
     ]
     table = [header]
     for user in result.get("users") or []:
@@ -166,6 +176,7 @@ def render_users_table(result: dict[str, Any]) -> str:
                 str(user.get("active_days", 0)),
                 str(user.get("unlicensed_active_days", 0) or ""),
                 ", ".join(user.get("organizations") or []),
+                str(user.get("license_source") or ""),
             ]
         )
 
@@ -182,6 +193,7 @@ def render_users_table(result: dict[str, Any]) -> str:
             "",
             str(totals.get("users_active_beyond_licence", 0) or ""),
             "",
+            "",
         ]
     )
 
@@ -189,7 +201,7 @@ def render_users_table(result: dict[str, Any]) -> str:
     lines = []
     for index, row in enumerate(table):
         cells = [
-            cell.ljust(widths[i]) if i in (0, 1, 2, 3, 4, 9) else cell.rjust(widths[i])
+            cell.ljust(widths[i]) if i in (0, 1, 2, 3, 4, 9, 10) else cell.rjust(widths[i])
             for i, cell in enumerate(row)
         ]
         lines.append("  ".join(cells).rstrip())
@@ -214,6 +226,8 @@ async def run(args: argparse.Namespace) -> int:
         reuse_existing=False if args.no_reuse else None,
         cache_enabled=False if args.no_cache else None,
         send_email=True if args.send_email else None,
+        enterprise_teams=False if args.no_enterprise_teams else None,
+        enterprise_teams_refresh=True if args.refresh_enterprise_teams else None,
     )
     if not settings.token:
         log.error("no GitHub token configured", step="cli_start")

@@ -35,7 +35,8 @@ Dependency direction is strictly one-way and should stay that way:
 
 ```
 main.py / cli.py → jobs.py → engine.collect → {reports.py, roster.py}
-                                            → {github_client.py, identity.py, audit_log.py}
+                                            → {github_client.py, identity.py, audit_log.py,
+                                               enterprise_teams.py}
                                             → ratelimit.py / config.py
 ```
 
@@ -51,6 +52,14 @@ Two independent data sides meet in `aggregate.user_report`:
   (the only per-user *retrospective* source, capped at 31 days), the live seats API, consumed
   licences, and the audit log. Every source degrades to a warning independently; a partial roster
   is never presented as complete.
+
+A fifth source answers *where* a licence came from, not whether it existed. `roster`'s
+`_settle_license_source` fills `license_source` / `license_source_type` / `license_source_origin`,
+first match wins: the organisation billed for the seat, then the local enterprise team list
+(`enterprise_teams.py`, cached at `out/identity/enterprise-teams-<ent>.json` and re-read from the
+API only on request), then the seat's own enterprise `assigning_team`, then a
+`copilot.cfb_seat_added` audit event. Nothing left over is guessed — the column stays blank. Note
+the general `organizations` list must never feed this; only the *granting* organisation does.
 
 `user_report` is a **LEFT JOIN from roster onto usage** — the roster decides who appears, usage only
 decides their numbers. Statuses: `licensed_active`, `licensed_idle`, `usage_unlicensed`.

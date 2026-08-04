@@ -94,6 +94,8 @@ def merged_settings(payload: dict[str, Any] | None = None) -> Settings:
         cache_enabled=payload.get("cache_enabled"),
         send_email=payload.get("send_email"),
         include_roster=payload.get("include_roster"),
+        enterprise_teams=payload.get("enterprise_teams"),
+        enterprise_teams_refresh=payload.get("refresh_enterprise_teams"),
     )
 
 
@@ -111,6 +113,14 @@ class JobRequest(BaseModel):
     include_roster: bool | None = Field(
         default=None,
         description="Also build the Copilot licence roster so idle licence holders appear",
+    )
+    enterprise_teams: bool | None = Field(
+        default=None,
+        description="Use the local enterprise team list to say where a licence came from",
+    )
+    refresh_enterprise_teams: bool | None = Field(
+        default=None,
+        description="Re-read the enterprise team list from the API instead of the local copy",
     )
 
 

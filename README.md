@@ -90,7 +90,8 @@ is unaffected and the missing source is reported as a warning.
 | --- | --- | --- |
 | Copilot seats | `manage_billing:copilot` or `read:enterprise` | Enterprise → *Copilot Business* (read) |
 | Consumed licences | `read:enterprise` | Enterprise → *Enterprise organization installations* / admin read |
-| Audit log (login history) | `read:audit_log` | Enterprise → *Audit log* (read) |
+| Audit log (login history, seat grants) | `read:audit_log` | Enterprise → *Audit log* (read) |
+| Enterprise teams (licence source) | `read:enterprise` | **Not supported** — these endpoints reject fine-grained tokens |
 
 Note the audit-log scope is **not** implied by `manage_billing:enterprise`. A token that reads
 usage fine may still 403 here; the roster degrades to a warning and drops only login-history
@@ -131,8 +132,9 @@ dimension found in the report (organization, repository, user, model, product, c
 per-column filters, and CSV/JSON downloads of either the rollup or the raw rows.
 
 **Licence holders** — the full roster joined onto usage, with independent *licence*, *usage* and
-*account* filters, a search box that also matches SCIM IDs and former logins, and its own CSV/JSON
-download.
+*account* filters, a search box that also matches SCIM IDs and former logins, a **licence from**
+column naming the organisation or enterprise team the seat was granted through, and its own
+CSV/JSON download.
 
 ## Licence holders
 
@@ -151,6 +153,7 @@ This tool solves both by collecting an entitlement side and joining it to usage.
 | `GET /enterprises/{ent}/copilot/billing/seats` | Live seats: stable numeric user ID, org, plan, seat start, pending cancellation, last activity | Authoritative for *now*, and the anchor for stable identity |
 | `GET /enterprises/{ent}/consumed-licenses` | `github_com_saml_name_id`, name, verified emails | The IdP identity survives a login change |
 | `GET /enterprises/{ent}/audit-log` | `user.rename` and `external_identity.*` events: `old_login`, `user`, `user_id`, IdP username/NameID | The only *retrospective* identity source — it says what a login **used to be**, so a hashed handle in an old report can be traced back |
+| `GET /enterprises/{ent}/teams` + `…/teams/{team}/memberships` | Enterprise team membership, cached locally | Says whether a licence came through an **enterprise team** rather than an organisation |
 
 Every observation is folded into an **identity ledger** in `out/identity/`, keyed by the numeric
 GitHub user ID (which never changes) and indexed by every login, SAML NameID, SCIM ID and email
@@ -218,13 +221,45 @@ A licence that is `seat_status: active` while the account is `account_status: de
 clearest thing this report can tell you: you are still paying for a seat belonging to somebody who
 has gone. It gets its own total and its own warning.
 
+### Where the licence came from
+
+A Copilot seat is granted either by an **organisation** or by an **enterprise team**, and the
+`licence from` column says which. Three fields carry it: `license_source` (the name),
+`license_source_type` (`organization` or `enterprise_team`) and `license_source_origin` (which piece
+of evidence decided it). First match wins:
+
+| Order | Evidence | `license_source_origin` |
+| --- | --- | --- |
+| 1 | The organisation **billed** for the seat — the Copilot seat's `organization`, or the licence export's organization column | `granting_org` |
+| 2 | The local enterprise team list, which the enterprise keeps as its source of truth | `team_list` |
+| 3 | The seat's own `assigning_team`, when it names an *enterprise* team | `assigning_team` |
+| 4 | A `copilot.cfb_seat_added` audit event's `seat_assignment` payload | `audit_log` |
+| — | Nothing could say: the column is left **blank** rather than guessed | *(empty)* |
+
+Only the organisation that granted the seat competes here. The separate `organizations` column keeps
+its meaning — every organisation the person belongs to — and would otherwise mask every enterprise
+team, since a team-licensed person is usually an organisation member too.
+
+The team list is written to `out/identity/enterprise-teams-<enterprise>.json` and **reused without
+calling the API again**, because membership changes far more slowly than usage does and listing it
+costs one request per team. Re-read it with `ENTERPRISE_TEAMS_REFRESH=true`,
+`--refresh-enterprise-teams`, or the **Re-read the enterprise team list** checkbox; the run warns
+whenever it is working from the snapshot, naming the date it was captured.
+
+> These two endpoints need a **classic** PAT with `read:enterprise` and reject fine-grained tokens,
+> which is a different credential from the billing permission the rest of the tool runs on. If the
+> token cannot read them the run warns and carries on, and team-granted licences fall back to the
+> seat payload or the audit log. Turn the whole source off with `ENTERPRISE_TEAMS=false` or
+> `--no-enterprise-teams`.
+
 A raw seat snapshot is written to `out/identity/seats-<enterprise>-<date>.json` on every run.
 The seats API is a point-in-time view, so these snapshots are what let you reconstruct a roster
 for a month you did not have the tool running. If you need to backfill further, the enterprise
 audit log carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled` — walk them backwards
-from today's roster. Note the tool already reads the audit log for *identity*, but not for these
-seat-lifecycle actions. Enterprise audit retention is **180 days**, so start snapshotting now.
+from today's roster. The tool reads `copilot.cfb_seat_added` already, but only to attribute a
+licence to an enterprise team, not to reconstruct seat history. Enterprise audit retention is
+**180 days**, so start snapshotting now.
 
 The roster costs one extra export plus a few paginated reads. Turn it off with
 `INCLUDE_ROSTER=false`, the **Include licence holders with no usage** checkbox, or `--no-roster`.
@@ -263,6 +298,10 @@ Same setup as above, then call the venv's Python directly — no activation need
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
   --users --account-status deprovisioned
 
+# the same, after re-reading enterprise team membership from the API
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
+  --users --refresh-enterprise-teams
+
 # the same run with every HTTP call recorded in a log file
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --log-file out/logs/run.log --log-level DEBUG
 ```
@@ -288,6 +327,8 @@ continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
 | `--user-status` | With `--users`: keep only `active`, `inactive` (comma-separated) |
 | `--account-status` | With `--users`: keep only `active`, `deprovisioned`, `unknown` (comma-separated) |
 | `--no-roster` | Skip the licence roster entirely (usage-only, one export) |
+| `--no-enterprise-teams` | Skip the enterprise team list, leaving team-granted licences unattributed |
+| `--refresh-enterprise-teams` | Re-read the enterprise team list from the API instead of the local copy |
 | `-o, --out` | Write to a file instead of stdout |
 | `--raw` | Emit the raw report rows instead of the rollup |
 | `--no-reuse` / `--no-cache` | Always create a fresh export / ignore the local cache |
@@ -354,6 +395,8 @@ All optional except the token; see `.env.example`.
 | `CONSUMED_LICENSES` | `true` | Read consumed licences for the SAML NameID |
 | `AUDIT_LOG` | `true` | Read the enterprise audit log to resolve rewritten logins (needs `read:audit_log`) |
 | `AUDIT_LOOKBACK_DAYS` | `180` | How far back to read the audit log; retention caps it at 180 |
+| `ENTERPRISE_TEAMS` | `true` | Build the enterprise team list so a team-granted licence can be named (needs a **classic** token with `read:enterprise`) |
+| `ENTERPRISE_TEAMS_REFRESH` | `false` | Re-read the team list from the API instead of `out/identity/enterprise-teams-<enterprise>.json` |
 | `LEDGER_ENABLED` | `true` | Persist the identity ledger in `out/identity/` |
 | `LOG_ENABLED` | `true` | Write the detailed step log to disk |
 | `LOG_DIR` | `out/logs` | Where log files go (relative paths resolve from the repo root) |
@@ -446,6 +489,10 @@ app/
   ratelimit.py      pacing, primary/secondary limits, backoff
   github_client.py  async HTTP client, retries, artifact downloads
   reports.py        create/reuse/poll/download/parse + disk cache
+  roster.py         licence entitlement, the join and the licence source
+  identity.py       the identity ledger: one person, however many logins
+  audit_log.py      login history and seat grants from the enterprise audit log
+  enterprise_teams.py  the local enterprise team list behind "licence from"
   engine.py         range vs per-day orchestration
   aggregate.py      schema detection, filters, per-day rollup
   jobs.py           job store, progress bus, persistence

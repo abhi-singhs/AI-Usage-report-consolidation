@@ -516,8 +516,11 @@ async def test_users_csv_lists_every_licence_holder():
     assert lines[0].startswith(
         "display_name,login,user_id,seat_status,user_status,account_status,licensed,credits"
     )
+    assert "organizations,license_source,license_source_type,license_source_origin" in lines[0]
     assert len(lines) == 4  # header + ana + bo + cy
     assert any(line.startswith("bo,bo,,revoked,inactive,unknown,True,0") for line in lines)
+    # Every licence here was billed to an organisation, so that is what the column says.
+    assert all("acme,organization,granting_org" in line for line in lines[1:])
 
 
 def test_user_report_without_a_roster_still_lists_usage():
@@ -1412,3 +1415,198 @@ async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
 
     assert {u["account_status"] for u in report["users"]} == {"unknown"}
     assert report["totals"]["licensed_deprovisioned"] == 0
+
+
+# ------------------------------------------------------- where a licence came from
+#
+# One column has to say whether a seat was granted by an organisation or by an
+# enterprise team. The organisation that was *billed* answers first; only when
+# there is none does the enterprise team evidence get a turn, in decreasing order
+# of how directly it ties the licence to the team.
+
+
+def seat_event(*, login: str, user_id: int, team: str = "", ts: int = 1_780_000_000_000):
+    """A ``copilot.cfb_seat_added`` entry, with or without a granting team."""
+    event = {
+        "@timestamp": ts,
+        "created_at": ts,
+        "action": "copilot.cfb_seat_added",
+        "actor": "acme_admin",
+        "user": login,
+        "user_id": user_id,
+        "owner": "acme",
+        "owner_type": "Business",
+    }
+    if team:
+        event["seat_assignment"] = {
+            "assigning_entity_type": "EnterpriseTeam",
+            "assigning_entity_name": team,
+        }
+    return event
+
+
+def team_seat(login: str, user_id: int, *, team: str, **extra):
+    """A seat granted through an enterprise team rather than an organisation."""
+    payload = seat(login, user_id, **extra)
+    payload["organization"] = None
+    payload["assigning_team"] = {
+        "id": 90,
+        "name": team,
+        "slug": f"ent:{team.lower()}",
+        "type": "enterprise",
+        "enterprise_id": 3,
+    }
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_the_organisation_billed_for_the_seat_is_the_licence_source():
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        enterprise_teams={"ent:platform": [{"login": "ana", "id": 1}]},
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    # Ana is in an enterprise team too, but an organisation was billed for her seat.
+    assert ana["license_source"] == "acme"
+    assert ana["license_source_type"] == "organization"
+    assert ana["license_source_origin"] == "granting_org"
+    assert ana["enterprise_teams"] == ["platform"]
+
+
+@pytest.mark.asyncio
+async def test_the_local_team_list_answers_when_no_organisation_granted_the_seat():
+    api = FakeGitHub(
+        rows_for=lambda _s, _e: [],
+        license_rows_for=lambda _s, _e: [],
+        seats=[team_seat("bo", 2, team="Payments")],
+        enterprise_teams={"ent:platform": [{"login": "bo", "id": 2}]},
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = next(u for u in report["users"] if u["login"] == "bo")
+
+    # The enterprise's own list outranks the team the seat happens to name.
+    assert bo["license_source"] == "platform"
+    assert bo["license_source_origin"] == "team_list"
+    assert bo["license_source_type"] == "enterprise_team"
+    assert bo["enterprise_teams"] == ["platform", "Payments"]
+
+
+@pytest.mark.asyncio
+async def test_the_seats_own_team_answers_when_the_list_does_not_know_the_person():
+    api = FakeGitHub(
+        rows_for=lambda _s, _e: [],
+        license_rows_for=lambda _s, _e: [],
+        seats=[team_seat("bo", 2, team="Payments")],
+        enterprise_teams={"ent:platform": [{"login": "someone-else", "id": 9}]},
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = next(u for u in report["users"] if u["login"] == "bo")
+
+    assert bo["license_source"] == "Payments"
+    assert bo["license_source_origin"] == "assigning_team"
+
+
+@pytest.mark.asyncio
+async def test_a_seat_added_audit_event_is_the_last_resort():
+    seatless = team_seat("bo", 2, team="Payments")
+    seatless.pop("assigning_team")
+
+    api = FakeGitHub(
+        rows_for=lambda _s, _e: [],
+        license_rows_for=lambda _s, _e: [],
+        seats=[seatless],
+        enterprise_teams={},
+        audit_events=[seat_event(login="bo", user_id=2, team="Payments")],
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = next(u for u in report["users"] if u["login"] == "bo")
+
+    assert bo["license_source"] == "Payments"
+    assert bo["license_source_origin"] == "audit_log"
+    assert "seat_assignments" in result.roster.sources
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_login_still_matches_the_team_list():
+    """The list knows the handle the person has since left; the numeric ID bridges it."""
+    hashed = "aa2bbd3898b8910656bb0eaadd1c25_acme"
+    seatless = team_seat(hashed, 2, team="Payments")
+    seatless.pop("assigning_team")
+
+    api = FakeGitHub(
+        rows_for=lambda _s, _e: [],
+        license_rows_for=lambda _s, _e: [],
+        seats=[seatless],
+        enterprise_teams={"ent:platform": [{"login": "bo", "id": 2}]},
+        audit_events=[rename_event(old_login="bo", new_login=hashed, user_id=2)],
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    person = next(u for u in report["users"] if u["user_id"] == 2)
+
+    assert person["license_source"] == "platform"
+    assert person["license_source_origin"] == "team_list"
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_invented_when_no_source_can_say():
+    seatless = team_seat("bo", 2, team="Payments")
+    seatless.pop("assigning_team")
+
+    api = FakeGitHub(
+        rows_for=lambda _s, _e: [],
+        license_rows_for=lambda _s, _e: [],
+        seats=[seatless],
+        enterprise_teams={},
+        audit_events=[seat_event(login="bo", user_id=2)],
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = next(u for u in report["users"] if u["login"] == "bo")
+
+    assert bo["license_source"] == ""
+    assert bo["license_source_type"] == ""
+    assert bo["license_source_origin"] == ""
+    assert report["totals"]["license_source_counts"][""] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_team_list_warns_instead_of_failing():
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=lambda _s, _e: [],
+        seats=[team_seat("bo", 2, team="Payments")],
+        enterprise_teams_status=403,
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+
+    assert result.roster is not None
+    assert any("enterprise team list could not be read" in w for w in result.roster.warnings)
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = next(u for u in report["users"] if u["login"] == "bo")
+    # The seat still names its own team, so the column is not empty.
+    assert bo["license_source"] == "Payments"
+
+
+@pytest.mark.asyncio
+async def test_usage_without_a_licence_has_no_licence_source():
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=lambda _s, _e: [],
+        seats=[],
+        enterprise_teams={"ent:platform": [{"login": "ana", "id": 1}]},
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["licensed"] is False
+    assert ana["license_source"] == ""

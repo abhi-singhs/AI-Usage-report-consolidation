@@ -506,6 +506,18 @@ ACCOUNT_STATUSES = (
     ACCOUNT_STATUS_UNKNOWN,
 )
 
+# Where a licence came from: the organisation that was billed for the seat, or the
+# enterprise team it was granted through. Empty when no source could say.
+LICENSE_SOURCE_ORG = "organization"
+LICENSE_SOURCE_TEAM = "enterprise_team"
+LICENSE_SOURCE_UNKNOWN = ""
+
+LICENSE_SOURCE_TYPES = (
+    LICENSE_SOURCE_ORG,
+    LICENSE_SOURCE_TEAM,
+    LICENSE_SOURCE_UNKNOWN,
+)
+
 
 def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
@@ -653,6 +665,12 @@ def user_report(
                 "display_name": logins_seen.get(key, key.split(":", 1)[-1]),
                 "identity_key": key,
                 "organizations": [],
+                "license_org": "",
+                "seat_assigning_team": "",
+                "enterprise_teams": [],
+                "license_source": "",
+                "license_source_type": "",
+                "license_source_origin": "",
                 "plan_type": None,
                 "seat_created_at": None,
                 "pending_cancellation_date": None,
@@ -782,6 +800,10 @@ def user_report(
             for value in ACCOUNT_STATUSES
         },
         "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
+        "license_source_counts": {
+            value: sum(1 for e in entries if (e.get("license_source_type") or "") == value)
+            for value in LICENSE_SOURCE_TYPES
+        },
         "credits": round(sum(e["credits"] for e in entries), 6),
         "users_active_beyond_licence": len(active_beyond_licence),
         "out_of_window_rows": out_of_window_rows,
@@ -839,6 +861,9 @@ USER_CSV_COLUMNS = (
     "unlicensed_active_days",
     "rows",
     "organizations",
+    "license_source",
+    "license_source_type",
+    "license_source_origin",
     "plan_type",
     "seat_created_at",
     "pending_cancellation_date",

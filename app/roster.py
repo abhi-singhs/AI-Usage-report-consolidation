@@ -15,6 +15,10 @@ Four sources, in decreasing order of authority for a *past* month:
 ``/enterprises/{ent}/audit-log``
     Login *history*. ``user.rename`` events pair the handle a past report embedded with
     the handle it became, which is what makes an old report row traceable to a person.
+
+A fifth source answers a narrower question - *where* a licence came from, an organisation
+or an enterprise team. See :func:`_settle_license_source` for the order of precedence and
+:mod:`app.enterprise_teams` for the local team list it leans on.
 """
 
 from __future__ import annotations
@@ -24,9 +28,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+from . import enterprise_teams as eteams
 from . import identity as ident
-from .aggregate import norm, to_date, to_number
-from .audit_log import fetch_audit_events
+from .aggregate import LICENSE_SOURCE_ORG, LICENSE_SOURCE_TEAM, norm, to_date, to_number
+from .audit_log import fetch_audit_events, fetch_seat_assignment_events
 from .config import IDENTITY_DIR, LICENSE_REPORT_TYPE, Settings, today_utc
 from .github_client import GitHubClient, GitHubError
 from .logging_setup import get_logger
@@ -80,6 +85,20 @@ class SeatRecord:
     display_name: str = ""
     identity_key: str = ""
     organizations: list[str] = field(default_factory=list)
+    # The organisation the licence was *granted through*, as opposed to every organisation
+    # the person happens to belong to. Only the Copilot seat and the licence export know
+    # it; consumed-licences member roles deliberately do not feed this.
+    license_org: str = ""
+    # The enterprise team named by the seat's own ``assigning_team``, kept apart from the
+    # settled list below because it ranks behind the local team list as evidence.
+    seat_assigning_team: str = ""
+    # Every enterprise team this person is attributed to, settled once all sources are in.
+    enterprise_teams: list[str] = field(default_factory=list)
+    # Settled once the roster has every source: where this licence came from, what kind of
+    # thing that is, and which piece of evidence decided it.
+    license_source: str = ""
+    license_source_type: str = ""
+    license_source_origin: str = ""
     plan_type: str | None = None
     seat_created_at: str | None = None
     pending_cancellation_date: str | None = None
@@ -103,6 +122,12 @@ class SeatRecord:
             "display_name": self.display_name or self.login,
             "identity_key": self.identity_key,
             "organizations": list(self.organizations),
+            "license_org": self.license_org,
+            "seat_assigning_team": self.seat_assigning_team,
+            "enterprise_teams": list(self.enterprise_teams),
+            "license_source": self.license_source,
+            "license_source_type": self.license_source_type,
+            "license_source_origin": self.license_source_origin,
             "plan_type": self.plan_type,
             "seat_created_at": self.seat_created_at,
             "pending_cancellation_date": self.pending_cancellation_date,
@@ -120,6 +145,11 @@ class SeatRecord:
         if self.user_id is None:
             self.user_id = other.user_id
         self.display_name = self.display_name or other.display_name
+        self.license_org = self.license_org or other.license_org
+        self.seat_assigning_team = self.seat_assigning_team or other.seat_assigning_team
+        self.license_source = self.license_source or other.license_source
+        self.license_source_type = self.license_source_type or other.license_source_type
+        self.license_source_origin = self.license_source_origin or other.license_source_origin
         self.plan_type = self.plan_type or other.plan_type
         self.seat_created_at = self.seat_created_at or other.seat_created_at
         self.pending_cancellation_date = (
@@ -139,6 +169,9 @@ class SeatRecord:
         for org in other.organizations:
             if org not in self.organizations:
                 self.organizations.append(org)
+        for team in other.enterprise_teams:
+            if team not in self.enterprise_teams:
+                self.enterprise_teams.append(team)
         for source in other.sources:
             if source not in self.sources:
                 self.sources.append(source)
@@ -156,6 +189,9 @@ class Roster:
     start_date: str = ""
     end_date: str = ""
     snapshot_path: str | None = None
+    # Provenance of the enterprise team list: how many teams, when it was captured and
+    # whether it came from the local snapshot or the API.
+    team_list: dict[str, Any] | None = None
 
     def record_for(self, identity: ident.Identity) -> SeatRecord:
         record = self.seats.get(identity.key)
@@ -204,6 +240,7 @@ class Roster:
             "sources": list(self.sources),
             "warnings": list(self.warnings),
             "snapshot_path": self.snapshot_path,
+            "team_list": dict(self.team_list) if self.team_list else None,
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -223,6 +260,12 @@ class Roster:
                 display_name=str(value.get("display_name") or ""),
                 identity_key=str(value.get("identity_key") or key),
                 organizations=list(value.get("organizations") or []),
+                license_org=str(value.get("license_org") or ""),
+                seat_assigning_team=str(value.get("seat_assigning_team") or ""),
+                enterprise_teams=list(value.get("enterprise_teams") or []),
+                license_source=str(value.get("license_source") or ""),
+                license_source_type=str(value.get("license_source_type") or ""),
+                license_source_origin=str(value.get("license_source_origin") or ""),
                 plan_type=value.get("plan_type"),
                 seat_created_at=value.get("seat_created_at"),
                 pending_cancellation_date=value.get("pending_cancellation_date"),
@@ -247,6 +290,7 @@ class Roster:
             start_date=str(payload.get("start_date") or ""),
             end_date=str(payload.get("end_date") or ""),
             snapshot_path=payload.get("snapshot_path"),
+            team_list=payload.get("team_list"),
         )
 
 
@@ -340,6 +384,11 @@ def _apply_license_rows(roster: Roster, rows: Sequence[Mapping[str, Any]]) -> in
         record = roster.record_for(identity)
         if "license_report" not in record.sources:
             record.sources.append("license_report")
+        # The organisation on a licence line item is the one that was billed for the seat,
+        # which is exactly the "licence from" answer - unlike the membership list, which
+        # also collects organisations that granted nothing.
+        if org and not record.license_org:
+            record.license_org = org
 
         day = to_date(_text(row, "date", "usage_date", "day"))
         if day is not None:
@@ -413,6 +462,20 @@ def _apply_seats(
             record.pending_cancellation_date = (
                 seat.get("pending_cancellation_date") or record.pending_cancellation_date
             )
+            organization = seat.get("organization")
+            org_login = (
+                str(organization.get("login") or "").strip()
+                if isinstance(organization, Mapping)
+                else ""
+            )
+            if org_login and not record.license_org:
+                record.license_org = org_login
+            # A seat can be granted through a team, and that team can be an enterprise one.
+            # An organisation team is ignored here: the organisation above already answers
+            # for it, and it is the higher-precedence answer anyway.
+            team = eteams.team_name_if_enterprise(seat.get("assigning_team"))
+            if team and not record.seat_assigning_team:
+                record.seat_assigning_team = team
         activity = seat.get("last_activity_at")
         if activity and (not record.last_activity_at or str(activity) > record.last_activity_at):
             record.last_activity_at = str(activity)
@@ -479,6 +542,183 @@ def _write_snapshot(
         return None
     log.debug("seat snapshot written", step="seat_snapshot", path=str(target), seats=len(seats))
     return str(target)
+
+
+# --------------------------------------------------------------------------
+# where the licence came from
+# --------------------------------------------------------------------------
+
+
+def _record_handles(roster: Roster, record: SeatRecord) -> list[str]:
+    """Every handle this person is known by, so a renamed login still matches a list."""
+    handles = [record.login]
+    identity = roster.ledger.resolve(record.identity_key) or roster.ledger.resolve(record.login)
+    if identity is not None:
+        handles.append(identity.login)
+        handles.extend(identity.aliases)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for handle in handles:
+        text = str(handle or "").strip()
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            ordered.append(text)
+    return ordered
+
+
+def _audit_team_for(
+    audit_teams: Mapping[str, str], record: SeatRecord, handles: Sequence[str]
+) -> str:
+    """The seat-grant event's team for this person, by numeric ID then by handle."""
+    if not audit_teams:
+        return ""
+    if record.user_id is not None:
+        found = audit_teams.get(f"id:{record.user_id}")
+        if found:
+            return found
+    for handle in handles:
+        found = audit_teams.get(f"login:{handle.lower()}")
+        if found:
+            return found
+    return ""
+
+
+def _settle_license_source(
+    roster: Roster,
+    teams: eteams.EnterpriseTeams | None,
+    audit_teams: Mapping[str, str] | None = None,
+) -> dict[str, int]:
+    """Decide, per person, whether the licence came from an organisation or a team.
+
+    First match wins, in decreasing order of how directly the evidence ties the licence to
+    the thing that granted it:
+
+    1. the organisation that was billed for the seat, from the Copilot seat or the licence
+       export - never the membership list, which also holds organisations that granted
+       nothing;
+    2. the local enterprise team list, which the enterprise keeps as its source of truth;
+    3. the seat's own ``assigning_team``, when it names an enterprise team;
+    4. a ``copilot.cfb_seat_added`` audit event.
+
+    Nothing is invented: a person no source can place is left blank, because a wrong
+    attribution is worse for a reclaim decision than an admitted gap.
+    """
+    counts = {"granting_org": 0, "team_list": 0, "assigning_team": 0, "audit_log": 0, "none": 0}
+
+    for record in roster.seats.values():
+        handles = _record_handles(roster, record)
+        listed = teams.teams_for(record.user_id, *handles) if teams else []
+        audited = _audit_team_for(audit_teams or {}, record, handles)
+
+        merged: list[str] = []
+        for team in [*listed, record.seat_assigning_team, audited]:
+            if team and team not in merged:
+                merged.append(team)
+        record.enterprise_teams = merged
+
+        if record.license_org:
+            record.license_source = record.license_org
+            record.license_source_type = LICENSE_SOURCE_ORG
+            record.license_source_origin = "granting_org"
+        elif listed:
+            record.license_source = "; ".join(listed)
+            record.license_source_type = LICENSE_SOURCE_TEAM
+            record.license_source_origin = "team_list"
+        elif record.seat_assigning_team:
+            record.license_source = record.seat_assigning_team
+            record.license_source_type = LICENSE_SOURCE_TEAM
+            record.license_source_origin = "assigning_team"
+        elif audited:
+            record.license_source = audited
+            record.license_source_type = LICENSE_SOURCE_TEAM
+            record.license_source_origin = "audit_log"
+        else:
+            record.license_source = ""
+            record.license_source_type = ""
+            record.license_source_origin = ""
+
+        counts[record.license_source_origin or "none"] += 1
+
+    return counts
+
+
+async def _resolve_license_sources(
+    client: GitHubClient,
+    roster: Roster,
+    settings: Settings,
+    teams: eteams.EnterpriseTeams | None,
+    *,
+    emit: EventFn | None = None,
+) -> None:
+    """Settle the licence source, reading the audit log only if something is still open.
+
+    The seat-grant query is a paginated audit-log read, so it is worth skipping when the
+    organisation, the team list and the seat payload have already placed everybody.
+    """
+
+    def notify(kind: str, **payload: Any) -> None:
+        if emit:
+            emit(kind, payload)
+
+    counts = _settle_license_source(roster, teams)
+    if not counts["none"] or not settings.audit_log:
+        log.info("licence sources settled", step="license_source", **counts)
+        return
+
+    notify("phase", phase="roster", message="Reading seat assignments from the audit log")
+    try:
+        pull = await fetch_seat_assignment_events(
+            client, roster.enterprise, lookback_days=settings.audit_lookback_days
+        )
+    except GitHubError as exc:
+        notify("roster_source", source="seat_assignments", ok=False, error=str(exc))
+        log.warning(
+            "seat assignment events unavailable",
+            step="roster_source",
+            source="seat_assignments",
+            error=str(exc),
+        )
+        return
+
+    if pull.all_failed:
+        notify("roster_source", source="seat_assignments", ok=False, error=pull.error_summary())
+        log.warning(
+            "seat assignment events unreadable",
+            step="roster_source",
+            source="seat_assignments",
+            error=pull.error_summary(),
+        )
+        return
+
+    # Oldest first, so the most recent grant for a person is the one left standing.
+    audit_teams: dict[str, str] = {}
+    for event in pull.events:
+        team = eteams.team_from_seat_event(event)
+        if not team:
+            continue
+        user_id = event.get("user_id")
+        if user_id not in (None, ""):
+            audit_teams[f"id:{user_id}"] = team
+        login = str(event.get("user") or "").strip()
+        if login:
+            audit_teams[f"login:{login.lower()}"] = team
+
+    if audit_teams:
+        roster.sources.append("seat_assignments")
+    counts = _settle_license_source(roster, teams, audit_teams)
+    notify(
+        "roster_source",
+        source="seat_assignments",
+        ok=True,
+        events=len(pull.events),
+        teams=len(audit_teams),
+    )
+    log.info(
+        "licence sources settled",
+        step="license_source",
+        seat_events=len(pull.events),
+        **counts,
+    )
 
 
 async def build_roster(
@@ -722,6 +962,53 @@ async def build_roster(
                     renames=renames,
                 )
 
+    # 5. Licence provenance: the local enterprise team list, which is the enterprise's own
+    #    record of who sits in which team and so of who could have been licensed through
+    #    one. Cache-first: the API is only called when there is no snapshot to trust.
+    teams: eteams.EnterpriseTeams | None = None
+    if settings.enterprise_teams:
+        notify("phase", phase="roster", message="Loading the enterprise team list")
+        teams = await eteams.load_or_fetch(
+            client, enterprise, refresh=settings.enterprise_teams_refresh
+        )
+        roster.team_list = teams.as_dict()
+        if teams:
+            roster.sources.append("enterprise_teams")
+            if teams.origin == "cache":
+                roster.warnings.append(
+                    "Enterprise team membership came from the local snapshot captured at "
+                    f"{teams.captured_at or 'an unknown time'}, not from the API. Set "
+                    "ENTERPRISE_TEAMS_REFRESH=true (or pass --refresh-enterprise-teams) to "
+                    "re-read it."
+                )
+        elif teams.error:
+            # These endpoints need a classic token with read:enterprise and reject
+            # fine-grained ones, so a token that works everywhere else can fail here.
+            roster.warnings.append(
+                "The enterprise team list could not be read, so a licence granted through "
+                "an enterprise team shows blank unless the seat itself names the team. "
+                "These endpoints need a classic token with read:enterprise and do not "
+                f"accept fine-grained tokens ({teams.error})."
+            )
+        notify(
+            "roster_source",
+            source="enterprise_teams",
+            ok=bool(teams),
+            teams=len(teams.teams),
+            members=teams.member_count,
+            origin=teams.origin,
+            error=teams.error,
+        )
+        log.info(
+            "enterprise team list applied",
+            step="roster_source",
+            source="enterprise_teams",
+            teams=len(teams.teams),
+            members=teams.member_count,
+            origin=teams.origin,
+            error=teams.error or "none",
+        )
+
     # Collapse records that the ledger has since joined onto one person.
     before_reconcile = len(roster.seats)
     roster.reconcile()
@@ -775,6 +1062,9 @@ async def build_roster(
         elif not record.licensed_days:
             record.licensed_days = _seat_licensed_days(record, start, end)
             inferred += 1
+
+    # Where each licence came from, now that every record is whole and re-keyed.
+    await _resolve_license_sources(client, roster, settings, teams, emit=emit)
 
     if settings.ledger_enabled:
         roster.ledger.save(enterprise)

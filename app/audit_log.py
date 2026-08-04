@@ -24,6 +24,11 @@ Two properties of the endpoint shape this module:
 * The API returns only the last three months unless the query carries an explicit
   ``created:`` bound, against a retention ceiling of 180 days. Every query therefore
   states its own lower bound rather than relying on the default.
+
+The same endpoint answers a second, unrelated question: ``copilot.cfb_seat_added`` records
+how a seat was granted, which is the last resort for attributing a licence to an enterprise
+team. :func:`fetch_seat_assignment_events` reads those; the payload itself is interpreted by
+:mod:`app.enterprise_teams`, which owns what an enterprise team looks like.
 """
 
 from __future__ import annotations
@@ -50,6 +55,12 @@ AUDIT_ACTIONS: tuple[str, ...] = (
     "external_identity.deprovision",
     "external_identity.update",
 )
+
+# Seat provenance, which is a different question from identity: ``cfb_seat_added`` records
+# how a Copilot seat was granted, and its ``seat_assignment`` payload names the enterprise
+# team when the grant came through one. Kept apart from AUDIT_ACTIONS so the identity pass
+# is unaffected by whether seat provenance is wanted.
+SEAT_ASSIGNMENT_ACTIONS: tuple[str, ...] = ("copilot.cfb_seat_added",)
 
 # The enterprise audit log retains 180 days. Asking for more is harmless but pointless.
 MAX_LOOKBACK_DAYS = 180
@@ -199,12 +210,31 @@ async def fetch_audit_events(
     return pull
 
 
+async def fetch_seat_assignment_events(
+    client: GitHubClient,
+    enterprise: str,
+    *,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+) -> AuditPull:
+    """Gather Copilot seat-grant events, oldest first.
+
+    The last event for a person is the one that describes the seat they now hold, so
+    chronological order lets a later grant overwrite an earlier one exactly as the
+    identity replay does.
+    """
+    return await fetch_audit_events(
+        client, enterprise, actions=SEAT_ASSIGNMENT_ACTIONS, lookback_days=lookback_days
+    )
+
+
 __all__ = [
     "AUDIT_ACTIONS",
     "AuditPull",
     "DEFAULT_LOOKBACK_DAYS",
     "MAX_LOOKBACK_DAYS",
+    "SEAT_ASSIGNMENT_ACTIONS",
     "fetch_audit_action",
     "fetch_audit_events",
+    "fetch_seat_assignment_events",
     "since_date",
 ]
