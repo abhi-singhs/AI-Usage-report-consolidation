@@ -1036,6 +1036,82 @@ async def test_an_undated_window_keeps_every_seat():
     assert _seat_covers_window(late, *WINDOW) is False
 
 
+# ------------------------------------------------------ pending cancellation
+#
+# The seats API answers "who is billed right now", and its pending cancellation
+# is the end of the *current* billing cycle - the last day of this month. Read
+# against a past window it looked like a licence that ended inside that window.
+
+
+def cancellation_cell(report, login: str) -> str:
+    """The one cancellation column, as the CSV and the browser table render it."""
+    user = next(u for u in report["users"] if u["login"] == login)
+    return agg.format_pending_cancellation(user)
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_after_the_window_is_marked_as_such():
+    result = await roster_for(
+        [seat("ana", 1, pending_cancellation_date="2026-08-31T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    # Stored as a plain date, reported as a date that belongs to another window.
+    assert ana["pending_cancellation_date"] == "2026-08-31"
+    assert ana["pending_cancellation_after_window"] is True
+    assert cancellation_cell(report, "ana") == "2026-08-31 (after window)"
+    assert "2026-08-31 (after window)" in agg.users_to_csv(report)
+    # A cancellation beyond the window takes nothing away from it.
+    assert ana["licensed_days"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_inside_the_window_is_reported_plainly():
+    result = await roster_for(
+        [seat("ana", 1, pending_cancellation_date="2026-07-02T00:00:00Z")],
+        license_rows_for=lambda _s, _e: [],
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["pending_cancellation_date"] == "2026-07-02"
+    assert ana["pending_cancellation_after_window"] is False
+    assert cancellation_cell(report, "ana") == "2026-07-02"
+    assert "after window" not in agg.users_to_csv(report)
+    # 1 and 2 July, then the seat stops.
+    assert ana["licensed_days"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_seat_with_no_cancellation_leaves_the_column_empty():
+    result = await roster_for([seat("ana", 1)], license_rows_for=lambda _s, _e: [])
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+
+    assert ana["pending_cancellation_date"] is None
+    assert ana["pending_cancellation_after_window"] is False
+    assert cancellation_cell(report, "ana") == ""
+
+
+def test_an_unparseable_cancellation_is_passed_through_unmarked():
+    """Degrade rather than guess: an unrecognised value is neither dated nor marked."""
+    assert agg.format_pending_cancellation({"pending_cancellation_date": "soon"}) == "soon"
+    assert agg.format_pending_cancellation({}) == ""
+
+
+def test_a_user_with_no_roster_record_has_no_cancellation():
+    """The usage_unlicensed branch builds its own base dict and must carry the flag."""
+    rows = usage_rows("", "")
+    schema = agg.detect_schema(rows, list(rows[0]))
+    report = agg.user_report(rows, schema, None)
+
+    ana = next(u for u in report["users"] if u["login"] == "ana")
+    assert ana["pending_cancellation_date"] is None
+    assert ana["pending_cancellation_after_window"] is False
+
+
 # ------------------------------------------------------ ledger key round-trip
 #
 # Roster.reconcile and user_report both look an identity up by its own
@@ -1314,6 +1390,36 @@ def test_a_seat_scheduled_to_stop_is_pending_cancellation_not_simply_licensed():
     assert users["ana"]["user_status"] == "inactive"
 
 
+def test_a_pending_cancellation_beyond_the_window_is_both_pending_and_marked():
+    """The two axes are different questions and a past-month report shows both.
+
+    ``seat_status`` asks whether the cancellation is still ahead of today; the reported
+    column asks whether it falls inside the window being read.
+    """
+    from app.config import today_utc
+    from app.roster import SeatRecord
+    from datetime import timedelta
+
+    future = (today_utc() + timedelta(days=45)).isoformat()
+    users, _ = _report_for(
+        {
+            "id:1": SeatRecord(
+                login="ana",
+                user_id=1,
+                licensed_days=31,
+                seat_created_at="2026-06-01T00:00:00Z",
+                pending_cancellation_date=future,
+                sources=["copilot_seats"],
+            )
+        },
+        sources=["copilot_seats"],
+    )
+
+    assert users["ana"]["seat_status"] == "pending_cancellation"
+    assert users["ana"]["pending_cancellation_after_window"] is True
+    assert agg.format_pending_cancellation(users["ana"]) == f"{future} (after window)"
+
+
 def test_a_cancellation_that_has_already_passed_reads_as_revoked():
     from app.roster import SeatRecord
 
@@ -1400,8 +1506,61 @@ async def test_a_deprovisioned_account_holding_a_licence_is_reported_and_warned_
 
 
 @pytest.mark.asyncio
+async def test_a_long_standing_seat_holder_counts_as_an_active_account():
+    """No provision event inside the lookback, but a live seat says the account exists.
+
+    external_identity events only fire at provision and deprovision time, and the audit
+    log is only read back as far as AUDIT_LOOKBACK_DAYS, so everyone who joined before
+    that generates nothing. Reporting the whole long-standing population as `unknown`
+    made the column useless for exactly the people it needed to describe.
+    """
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_events=[],  # readable, and quiet
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    by_login = {u["login"]: u for u in report["users"]}
+
+    assert by_login["ana"]["seat_status"] == "active"
+    assert by_login["ana"]["account_status"] == "active"
+    # bo is in the licence export only, so there is no standing seat to infer from.
+    assert by_login["bo"]["seat_status"] == "revoked"
+    assert by_login["bo"]["account_status"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_a_deprovision_event_beats_a_live_seat():
+    """The seat-holder inference must never bury the finding it exists to surface."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1), seat("bo", 2)],
+        audit_events=[identity_event("external_identity.deprovision", login="bo", user_id=2)],
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    by_login = {u["login"]: u for u in report["users"]}
+
+    assert by_login["bo"]["seat_status"] == "active"
+    assert by_login["bo"]["account_status"] == "deprovisioned"
+    assert report["totals"]["licensed_deprovisioned"] == 1
+
+
+@pytest.mark.asyncio
 async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
-    """Missing read:audit_log must not be reported as "everyone is still here"."""
+    """Missing read:audit_log must not be reported as "everyone is still here".
+
+    A live seat is only evidence of an existing account when something could have told
+    us otherwise. With the audit log refused outright, nothing could, so holding a seat
+    proves nothing and the honest answer is unknown.
+    """
     api = FakeGitHub(
         rows_for=usage_rows,
         license_rows_for=licence_rows,
@@ -1415,6 +1574,7 @@ async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
 
     assert {u["account_status"] for u in report["users"]} == {"unknown"}
     assert report["totals"]["licensed_deprovisioned"] == 0
+    assert any("read:audit_log" in w for w in result.warnings)
 
 
 # ------------------------------------------------------- where a licence came from

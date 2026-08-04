@@ -547,18 +547,26 @@ def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
 
 
-def _account_status(active: bool | None) -> str:
+def _account_status(active: bool | None, *, seated: bool, audit_log_read: bool) -> str:
     """Account lifecycle, from the audit log's provision/deprovision events.
 
-    ``unknown`` rather than ``active`` is the honest default. Reading the audit log needs
-    ``read:audit_log``, a different scope from the billing permission the rest of the tool
-    runs on, and it degrades to a warning when refused - so presenting an unverified
-    account as active would turn a missing scope into a silent claim that someone is
-    still with the organisation.
+    Those events only fire when somebody is provisioned or deprovisioned, and the audit
+    log is only queried back as far as ``AUDIT_LOOKBACK_DAYS``, so long-standing users
+    generate no event at all. Holding a live Copilot seat is the standing evidence that
+    fills the gap: the seats API resolved an assignee for them today, so the account
+    exists. A positive deprovision event still wins - that pairing, a live seat billed to
+    an account that has gone, is the whole point of reporting this.
+
+    ``unknown`` is kept for anyone with neither kind of evidence, and for every user when
+    the audit log could not be read at all. Reading it needs ``read:audit_log``, a
+    different scope from the billing permission the rest of the tool runs on, and a silent
+    ``active`` there would turn a missing scope into a claim that nobody has left.
     """
-    if active is None:
-        return ACCOUNT_STATUS_UNKNOWN
-    return ACCOUNT_STATUS_ACTIVE if active else ACCOUNT_STATUS_DEPROVISIONED
+    if active is not None:
+        return ACCOUNT_STATUS_ACTIVE if active else ACCOUNT_STATUS_DEPROVISIONED
+    if seated and audit_log_read:
+        return ACCOUNT_STATUS_ACTIVE
+    return ACCOUNT_STATUS_UNKNOWN
 
 
 def _seat_status(seat: Any | None, licensed: bool, *, seat_roster_read: bool) -> str:
@@ -632,7 +640,9 @@ def user_report(
     seats: Mapping[str, Any] = getattr(roster, "seats", {}) or {}
     # Tells "not on the live seat roster" apart from "the live seat roster was never
     # read", which is the difference between a revoked seat and no evidence either way.
-    seat_roster_read = "copilot_seats" in list(getattr(roster, "sources", None) or [])
+    roster_sources = list(getattr(roster, "sources", None) or [])
+    seat_roster_read = "copilot_seats" in roster_sources
+    audit_log_read = "audit_log" in roster_sources
 
     # Roster membership alone is not entitlement. A record only proves the person held a
     # licence *in this window* if it covers at least one day of it, and that is only a
@@ -731,6 +741,14 @@ def user_report(
             report_login and report_login != base.get("login")
         )
 
+        # The live seat roster reports the end of the *current* billing cycle, so for any
+        # window that is not the current month the cancellation names a day beyond it.
+        # Flagged rather than hidden: the seat really is scheduled to end, just not here.
+        cancellation = to_date(base.get("pending_cancellation_date"))
+        base["pending_cancellation_after_window"] = bool(
+            cancellation is not None and window_end is not None and cancellation > window_end
+        )
+
         licensed = seat is not None
         if licensed and window_known and not to_number(base.get("licensed_days")):
             # In the roster but covering none of the window: a seat that was assigned
@@ -766,9 +784,14 @@ def user_report(
         # Working evidence, not a reported column: at enterprise scale this is a list per
         # user per day and it has already been reduced to the numbers above.
         base.pop("licensed_day_set", None)
+        seat_sources = list(getattr(seat, "sources", None) or [])
         base["seat_status"] = _seat_status(seat, licensed, seat_roster_read=seat_roster_read)
         base["user_status"] = USER_STATUS_ACTIVE if credits else USER_STATUS_INACTIVE
-        base["account_status"] = _account_status(base.get("account_active"))
+        base["account_status"] = _account_status(
+            base.get("account_active"),
+            seated="copilot_seats" in seat_sources,
+            audit_log_read=audit_log_read,
+        )
         base["assigned_by"] = assigned_by(
             base.get("license_source"), base.get("license_source_type")
         )
@@ -901,6 +924,20 @@ USER_CSV_COLUMNS = (
 )
 
 
+def format_pending_cancellation(user: Mapping[str, Any]) -> str:
+    """The one cancellation cell, marked when the seat ends after the reported window.
+
+    ``/copilot/billing/seats`` is a snapshot of today, and its pending cancellation is the
+    end of the current billing cycle. Printing that bare against a past month reads as a
+    licence that ended inside it, so the suffix says which window the date belongs to.
+    """
+    value = user.get("pending_cancellation_date")
+    if value in (None, ""):
+        return ""
+    text = str(value)
+    return f"{text} (after window)" if user.get("pending_cancellation_after_window") else text
+
+
 def users_to_csv(result: Mapping[str, Any]) -> str:
     """The per-user roster join as CSV."""
     buffer = io.StringIO()
@@ -909,6 +946,9 @@ def users_to_csv(result: Mapping[str, Any]) -> str:
     for user in result.get("users") or []:
         cells = []
         for column in USER_CSV_COLUMNS:
+            if column == "pending_cancellation_date":
+                cells.append(format_pending_cancellation(user))
+                continue
             value = user.get(column)
             cells.append("; ".join(str(v) for v in value) if isinstance(value, list) else value)
         writer.writerow(cells)

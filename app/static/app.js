@@ -411,7 +411,7 @@ function renderUsers(data) {
 
   const head = [
     'user', 'login', 'seat', 'usage', 'account', 'credits', 'licensed days', 'active days',
-    'unlicensed days', 'organisations', 'assigned by', 'plan', 'last activity',
+    'unlicensed days', 'organisations', 'assigned by', 'plan', 'licence ends', 'last activity',
   ];
   $('user-table').tHead.innerHTML =
     `<tr>${head.map((h, i) => `<th class="${i >= 5 && i <= 8 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
@@ -421,6 +421,12 @@ function renderUsers(data) {
       const renamed = u.identity_resolved
         ? ` <span class="pill" title="Reported as ${escapeHtml(u.report_login)}">renamed</span>`
         : '';
+      // The seat roster is a snapshot of today, so a pending cancellation is often the
+      // end of the current billing cycle rather than an event inside the reported window.
+      const cancels = escapeHtml((u.pending_cancellation_date || '').slice(0, 10));
+      const cancelCell = cancels && u.pending_cancellation_after_window
+        ? `${cancels} <span class="pill" title="The seat roster is a snapshot of today; this cancellation falls after the reported window">after window</span>`
+        : cancels;
       return `<tr class="seat-${escapeHtml(u.seat_status)} usage-${escapeHtml(u.user_status)} account-${escapeHtml(u.account_status)}">
         <td>${escapeHtml(u.display_name || '')}${renamed}</td>
         <td>${escapeHtml(u.login || '')}</td>
@@ -434,6 +440,7 @@ function renderUsers(data) {
         <td>${escapeHtml((u.organizations || []).join(', '))}</td>
         <td>${assignedBy(u)}</td>
         <td>${escapeHtml(u.plan_type || '')}</td>
+        <td>${cancelCell}</td>
         <td>${escapeHtml((u.last_activity_at || '').slice(0, 10))}</td>
       </tr>`;
     })

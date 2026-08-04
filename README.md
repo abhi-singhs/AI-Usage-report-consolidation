@@ -209,17 +209,31 @@ at once.
 
 | Value | Meaning |
 | --- | --- |
-| `active` | Provisioned in the identity provider |
+| `active` | Provisioned in the identity provider, or holding a live Copilot seat with no deprovision on record |
 | `deprovisioned` | The person has left, or their access was removed |
-| `unknown` | No audit evidence either way — including when the audit log could not be read |
+| `unknown` | No evidence either way — including when the audit log could not be read |
 
-`unknown` is deliberate. Reading the audit log needs `read:audit_log`, a different scope from the
-billing permission the rest of the tool runs on, so defaulting to `active` would turn a missing
-scope into a silent claim that someone is still with the organisation.
+Those events only fire when somebody is provisioned or deprovisioned, and the audit log is only
+read back as far as `AUDIT_LOOKBACK_DAYS`, so long-standing users generate nothing. Holding a live
+Copilot seat fills that gap: the seats API resolved an assignee for them today, so the account
+exists. A deprovision event still overrides it.
+
+`unknown` survives for anyone with neither kind of evidence, and for every user when the audit log
+could not be read at all. Reading it needs `read:audit_log`, a different scope from the billing
+permission the rest of the tool runs on, so with nothing able to contradict it a live seat proves
+nothing and defaulting to `active` would be a claim that nobody has left.
 
 A licence that is `seat_status: active` while the account is `account_status: deprovisioned` is the
 clearest thing this report can tell you: you are still paying for a seat belonging to somebody who
 has gone. It gets its own total and its own warning.
+
+The seats API reports a pending cancellation as the end of the **current billing cycle** — for
+monthly billing, the last day of the month you run the report in. Against a past window that date
+belongs to a different month, so the licence-end column marks it: `2026-08-31 (after window)`. A
+cancellation that genuinely falls inside the window is shown plainly. The two are different
+questions: `seat_status` asks whether the cancellation is still ahead of *today*, the column marks
+whether the date falls inside the *reported window*. Neither changes `licensed_days`, which is
+always clamped to the window.
 
 ### Where the licence came from
 

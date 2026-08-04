@@ -358,17 +358,19 @@ def test_users_endpoint_lists_zero_usage_licence_holders(roster_client):
     assert by_login["bo"]["seat_status"] == "active"
     assert by_login["bo"]["user_status"] == "inactive"
     assert by_login["bo"]["credits"] == 0
-    # No audit log evidence either way, so the account state is unknown rather than
-    # optimistically active.
-    assert {u["account_status"] for u in body["users"]} == {"unknown"}
+    # No audit event for any of them - these are long-standing users, not people who
+    # were provisioned inside the lookback - but they hold live seats and the audit log
+    # was readable, so the accounts are known to exist.
+    assert {u["account_status"] for u in body["users"]} == {"active"}
     assert body["totals"]["licensed"] == 3
     assert body["totals"]["licensed_inactive"] == 2
     assert body["totals"]["seat_status_counts"]["active"] == 3
     assert body["totals"]["user_status_counts"] == {"active": 1, "inactive": 2}
-    assert body["totals"]["account_status_counts"]["unknown"] == 3
+    assert body["totals"]["account_status_counts"]["active"] == 3
     # Every seat here was billed to an organisation, so that is the licence source.
     assert by_login["ana"]["license_source"] == "acme"
     assert by_login["ana"]["license_source_type"] == "organization"
+    assert by_login["ana"]["assigned_by"] == "org:acme"
     assert body["totals"]["license_source_counts"] == {
         "organization": 3,
         "enterprise_team": 0,
@@ -398,6 +400,7 @@ def test_a_licence_granted_by_an_enterprise_team_is_named_as_such(roster_client)
     assert dee["license_source"] == "platform"
     assert dee["license_source_type"] == "enterprise_team"
     assert dee["license_source_origin"] == "team_list"
+    assert dee["assigned_by"] == "ent_team:platform"
     assert body["totals"]["license_source_counts"]["enterprise_team"] == 1
 
 
@@ -416,7 +419,7 @@ def test_users_endpoint_filters_by_each_status(roster_client):
     both = roster_client.get(f"{base}?seat_status=active&user_status=active").json()
     assert {u["login"] for u in both["users"]} == {"ana"}
 
-    unknown = roster_client.get(f"{base}?account_status=unknown").json()
+    unknown = roster_client.get(f"{base}?account_status=active").json()
     assert len(unknown["users"]) == 3
     assert roster_client.get(f"{base}?account_status=deprovisioned").json()["users"] == []
 
@@ -431,7 +434,7 @@ def test_users_csv_download(roster_client):
     body = response.text
     assert body.startswith("display_name,login,user_id,seat_status,user_status,account_status")
     assert "assigned_by" in body
-    assert "bo,bo,2,active,inactive,unknown" in body
+    assert "bo,bo,2,active,inactive,active" in body
 
 
 def test_the_users_endpoint_keeps_both_kinds_of_warning(roster_client):

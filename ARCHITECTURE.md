@@ -282,6 +282,16 @@ last  = min(window_end,   pending_cancellation_date or window_end)
 days  = max(0, (last - first).days + 1)
 ```
 
+**Pending cancellation is a billing-cycle boundary, not a window event.** A seat marked for
+cancellation reports the end of the *current* billing cycle — for monthly billing, the last day of
+the month the report is run in. So a report for a past month would otherwise print `2026-08-31`
+against July and read as a licence that ended inside it. The date is stored as a plain date (the API
+returns a timestamp) and carried in one column, `pending_cancellation_date`; the per-user report adds
+`pending_cancellation_after_window` when it falls beyond `window_end`, and the users CSV and the
+browser table render that as `2026-08-31 (after window)`. The arithmetic above is unaffected — the
+`min` already clamped it — so this changes what is *reported*, never what is counted. JSON consumers
+keep the plain ISO date plus the boolean.
+
 Every run also writes a raw snapshot to `out/identity/seats-<slug>-<date>.json`. The seats API is a
 point-in-time view with no history, so these snapshots are what make past months reconstructable
 later.
@@ -529,6 +539,13 @@ independently.
 export would be indistinguishable from a real revocation. A licence that lapsed mid-window shows up
 instead as `unlicensed_active_days`, wherever the person kept spending after it.
 
+`pending_cancellation` and `pending_cancellation_after_window` measure the same date against two
+different axes and are not interchangeable. `seat_status` asks whether the cancellation is still
+ahead of *today* — the question "is this seat still going to stop"; the reported column asks whether
+it falls inside the *reported window* — the question "does this date belong to the month I am
+reading". A July report run in August routinely shows both: `pending_cancellation`, dated
+`2026-08-31 (after window)`.
+
 The "not on the live seat roster" half of `revoked` needs `roster.sources` as well as the record —
 absence is only evidence when the seats API was actually read. When it was not, the entry stays
 `active` rather than claiming a revocation nobody checked.
@@ -545,15 +562,21 @@ log sets from `external_identity.provision` / `external_identity.deprovision`:
 
 | Value | Meaning |
 | --- | --- |
-| `active` | Provisioned in the IdP |
+| `active` | Provisioned in the IdP, **or** holding a live Copilot seat with no deprovision on record |
 | `deprovisioned` | The person has left, or their access was removed |
-| `unknown` | No audit evidence either way, including when the audit log could not be read |
+| `unknown` | No evidence either way, including when the audit log could not be read |
 
-`unknown` rather than an optimistic `active` is the point: reading the audit log needs
-`read:audit_log`, a different scope from the billing permission the rest of the tool runs on, and it
-degrades to a warning when refused. Presenting an unverified account as active would turn a missing
-scope into a silent claim that someone is still with the organisation. The same applies past the
-audit lookback window — someone deprovisioned before it opened reads as `unknown`, not `active`.
+Those events only fire at provision and deprovision time, and the audit log is only read back as
+far as `AUDIT_LOOKBACK_DAYS`, so everybody who joined before that generates nothing at all. Holding
+a live seat is the standing evidence that fills the gap: the seats API resolved an assignee for them
+today, so the account exists. A positive deprovision event still wins over it — that pairing, a live
+seat billed to an account that has gone, is the whole reason the column is here.
+
+`unknown` remains for anyone with neither kind of evidence, and for *every* user when the audit log
+could not be read at all. Reading it needs `read:audit_log`, a different scope from the billing
+permission the rest of the tool runs on, and it degrades to a warning when refused. With nothing
+able to contradict it, a live seat proves nothing, and a silent `active` there would turn a missing
+scope into a claim that nobody has left.
 
 `account_status: deprovisioned` alongside `seat_status: active` is the sharpest finding the tool can
 produce — a live, billed seat belonging to an account that no longer exists — so it gets its own

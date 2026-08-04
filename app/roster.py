@@ -426,6 +426,17 @@ def _seat_covers_window(seat: Mapping[str, Any], start: Any, end: Any) -> bool:
     return True
 
 
+def _as_iso_date(value: Any) -> Any:
+    """A date-only string when the value parses as a date, else the value untouched.
+
+    The seats API hands back full timestamps (``2026-08-31T00:00:00Z``) for what is a
+    billing-cycle boundary, and a timestamp in a column of dates reads as more precision
+    than the field has. Anything unparseable is passed through rather than dropped.
+    """
+    parsed = to_date(value)
+    return parsed.isoformat() if parsed is not None else value
+
+
 def _apply_seats(
     roster: Roster, seats: Sequence[Mapping[str, Any]], start: str = "", end: str = ""
 ) -> tuple[int, int]:
@@ -459,8 +470,12 @@ def _apply_seats(
             # Only an in-window seat may describe this window's entitlement dates;
             # a later seat's start would otherwise drive _seat_licensed_days.
             record.seat_created_at = seat.get("created_at") or record.seat_created_at
+            # A pending cancellation is the end of the *current* billing cycle, so for any
+            # window that is not the current month it names a day outside it. Kept as a
+            # plain date; the per-user report marks the ones that land after the window.
             record.pending_cancellation_date = (
-                seat.get("pending_cancellation_date") or record.pending_cancellation_date
+                _as_iso_date(seat.get("pending_cancellation_date"))
+                or record.pending_cancellation_date
             )
             organization = seat.get("organization")
             org_login = (
@@ -939,8 +954,10 @@ async def build_roster(
                     observed += 1
                     if event.get("old_login"):
                         renames += 1
-                if pull.events:
-                    roster.sources.append("audit_log")
+                # Recorded whenever the log was actually readable, events or not. A quiet
+                # audit log is still an answer - it is the difference between "nobody was
+                # deprovisioned in the lookback" and "nobody could check".
+                roster.sources.append("audit_log")
                 if pull.failures:
                     roster.warnings.append(
                         "Part of the audit log could not be read, so some login history "
