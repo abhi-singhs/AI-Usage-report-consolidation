@@ -323,9 +323,18 @@ async def result(
 async def users(
     job_id: str,
     request: Request,
-    status: str | None = Query(
+    seat_status: str | None = Query(
         default=None,
-        description="Filter by licence status: licensed_active, licensed_idle, usage_unlicensed",
+        description="Filter by licence disposition: active, pending_cancellation, revoked, "
+        "inactive, none (comma-separated)",
+    ),
+    user_status: str | None = Query(
+        default=None,
+        description="Filter by usage in the window: active, inactive (comma-separated)",
+    ),
+    account_status: str | None = Query(
+        default=None,
+        description="Filter by account state: active, deprovisioned, unknown (comma-separated)",
     ),
 ) -> dict[str, Any]:
     """The full licence roster joined onto usage, including zero-usage seat holders."""
@@ -333,9 +342,15 @@ async def users(
     if job.result is None:
         raise HTTPException(status_code=409, detail=f"Job is {job.status}; no result yet")
     payload = jobstore.users_for(job, filters=_parse_filters(request))
-    if status:
-        wanted = {s.strip() for s in status.split(",") if s.strip()}
-        payload["users"] = [u for u in payload["users"] if u.get("status") in wanted]
+    for field, wanted in (
+        ("seat_status", seat_status),
+        ("user_status", user_status),
+        ("account_status", account_status),
+    ):
+        if not wanted:
+            continue
+        values = {v.strip() for v in wanted.split(",") if v.strip()}
+        payload["users"] = [u for u in payload["users"] if u.get(field) in values]
     return payload
 
 

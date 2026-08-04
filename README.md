@@ -130,9 +130,9 @@ and a running activity log. **Cancel** stops a run mid-flight.
 dimension found in the report (organization, repository, user, model, product, cost center, …),
 per-column filters, and CSV/JSON downloads of either the rollup or the raw rows.
 
-**Licence holders** — the full roster joined onto usage, with a status filter (*licensed, zero
-usage* / *licensed and active* / *usage with no licence*), a search box that also matches SCIM IDs
-and former logins, and its own CSV/JSON download.
+**Licence holders** — the full roster joined onto usage, with independent *licence*, *usage* and
+*account* filters, a search box that also matches SCIM IDs and former logins, and its own CSV/JSON
+download.
 
 ## Licence holders
 
@@ -181,13 +181,42 @@ Where the evidence is genuinely ambiguous the ledger keeps the records apart and
 you, rather than guessing. That direction is deliberate — a duplicate row is visible and
 recoverable, whereas merging two people silently erases one and bills their credits to the other.
 
-Each user then gets a status:
+Each user then gets three statuses, kept apart because one field could not answer three questions
+at once.
 
-| Status | Meaning |
+**`seat_status`** — what happened to the licence:
+
+| Value | Meaning |
 | --- | --- |
-| `licensed_active` | Held a licence and consumed credits |
-| `licensed_idle` | **Held a licence and consumed nothing** — the users missing from the raw report |
-| `usage_unlicensed` | Consumed credits with no licence row: removed mid-cycle, or the licence source was unavailable |
+| `active` | Held the licence for the window, with nothing scheduled |
+| `pending_cancellation` | Still licensed, but the seat is scheduled to stop |
+| `revoked` | Licensed during the window, gone since — a cancellation that has already passed, or a person the live seat roster no longer carries |
+| `inactive` | In the roster, but the record covers no day of this window |
+| `none` | No licence record at all: removed mid-cycle, or the licence source was unavailable |
+
+**`user_status`** — what they did with it:
+
+| Value | Meaning |
+| --- | --- |
+| `active` | Consumed credits in the window |
+| `inactive` | **Consumed nothing** — with a licence, these are the users missing from the raw report |
+
+**`account_status`** — whether the account still exists, read from the audit log's
+`external_identity.provision` / `external_identity.deprovision` events:
+
+| Value | Meaning |
+| --- | --- |
+| `active` | Provisioned in the identity provider |
+| `deprovisioned` | The person has left, or their access was removed |
+| `unknown` | No audit evidence either way — including when the audit log could not be read |
+
+`unknown` is deliberate. Reading the audit log needs `read:audit_log`, a different scope from the
+billing permission the rest of the tool runs on, so defaulting to `active` would turn a missing
+scope into a silent claim that someone is still with the organisation.
+
+A licence that is `seat_status: active` while the account is `account_status: deprovisioned` is the
+clearest thing this report can tell you: you are still paying for a seat belonging to somebody who
+has gone. It gets its own total and its own warning.
 
 A raw seat snapshot is written to `out/identity/seats-<enterprise>-<date>.json` on every run.
 The seats API is a point-in-time view, so these snapshots are what let you reconstruct a roster
@@ -228,7 +257,11 @@ Same setup as above, then call the venv's Python directly — no activation need
 
 # just the wasted licences, as CSV for reclaim
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
-  --users --status licensed_idle --format csv --out out/idle-licences.csv
+  --users --user-status inactive --format csv --out out/idle-licences.csv
+
+# seats still billed to accounts that have been deprovisioned
+.venv/bin/python -m app.cli -e ACME -s 2026-07-01 --end 2026-07-31 \
+  --users --account-status deprovisioned
 
 # the same run with every HTTP call recorded in a log file
 .venv/bin/python -m app.cli -e ACME -s 2026-07-01 --log-file out/logs/run.log --log-level DEBUG
@@ -251,7 +284,9 @@ continuation differs (backtick instead of `\`, and Command Prompt uses `^`):
 | `-f, --filter` | `column=value`, repeatable, case-insensitive substring match |
 | `--format` | `table` (default), `csv`, `json` |
 | `--users` | Per-user licence roster instead of the per-day rollup |
-| `--status` | With `--users`: keep only `licensed_active`, `licensed_idle`, `usage_unlicensed` (comma-separated) |
+| `--seat-status` | With `--users`: keep only `active`, `pending_cancellation`, `revoked`, `inactive`, `none` (comma-separated) |
+| `--user-status` | With `--users`: keep only `active`, `inactive` (comma-separated) |
+| `--account-status` | With `--users`: keep only `active`, `deprovisioned`, `unknown` (comma-separated) |
 | `--no-roster` | Skip the licence roster entirely (usage-only, one export) |
 | `-o, --out` | Write to a file instead of stdout |
 | `--raw` | Emit the raw report rows instead of the rollup |
@@ -382,7 +417,7 @@ The UI is a thin client over these endpoints, so you can script against them too
 | `GET` | `/api/jobs/{id}/events` | Server-sent progress events |
 | `POST` | `/api/jobs/{id}/cancel` | Cancel a running job |
 | `GET` | `/api/jobs/{id}/result` | Aggregated result (`group_by`, `filter_<column>`) |
-| `GET` | `/api/jobs/{id}/users` | Licence roster joined onto usage (`status=licensed_idle,…`) |
+| `GET` | `/api/jobs/{id}/users` | Licence roster joined onto usage (`seat_status=`, `user_status=`, `account_status=`) |
 | `GET` | `/api/jobs/{id}/download` | `format=csv\|json`, `raw=true` for unaggregated rows, `view=users` for the roster |
 | `GET` | `/api/jobs/{id}/log` | The detailed step log for one run (`lines=N` to tail, `download=true` to save) |
 | `GET` | `/api/logs` | List the log files on disk |

@@ -457,7 +457,11 @@ def users_for(job: Job, *, filters=None) -> dict[str, Any]:
     out["enterprise"] = job.params.get("enterprise")
     out["start_date"] = job.params.get("start_date")
     out["end_date"] = job.params.get("end_date")
-    out["warnings"] = job.warnings
+    # Collection warnings and join warnings are different findings - "a roster source was
+    # unavailable" versus "this user held a licence while their account was gone" - so the
+    # run's are added to the report's rather than replacing them.
+    seen = list(out.get("warnings") or [])
+    out["warnings"] = seen + [w for w in job.warnings if w not in seen]
     return out
 
 
