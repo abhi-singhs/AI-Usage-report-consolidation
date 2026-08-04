@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Mapping, Sequence
 
+from .config import today_utc
 from .logging_setup import get_logger
 
 Row = dict[str, Any]
@@ -469,13 +470,90 @@ def rows_to_csv(rows: Sequence[Row], headers: Sequence[str]) -> str:
 # --------------------------------------------------------------------------
 
 
-USER_STATUS_LICENSED_ACTIVE = "licensed_active"
-USER_STATUS_LICENSED_IDLE = "licensed_idle"
-USER_STATUS_USAGE_UNLICENSED = "usage_unlicensed"
+# Three orthogonal facts about a person in the reported window, kept apart because
+# collapsing them is what made the old single ``status`` unable to say things like
+# "held a licence that is pending cancellation and consumed nothing".
+#
+# 1. seat_status  - what happened to the licence.
+SEAT_STATUS_ACTIVE = "active"
+SEAT_STATUS_PENDING_CANCELLATION = "pending_cancellation"
+SEAT_STATUS_REVOKED = "revoked"
+SEAT_STATUS_INACTIVE = "inactive"
+SEAT_STATUS_NONE = "none"
+
+SEAT_STATUSES = (
+    SEAT_STATUS_ACTIVE,
+    SEAT_STATUS_PENDING_CANCELLATION,
+    SEAT_STATUS_REVOKED,
+    SEAT_STATUS_INACTIVE,
+    SEAT_STATUS_NONE,
+)
+
+# 2. user_status - did this person consume anything in the window.
+USER_STATUS_ACTIVE = "active"
+USER_STATUS_INACTIVE = "inactive"
+
+USER_STATUSES = (USER_STATUS_ACTIVE, USER_STATUS_INACTIVE)
+
+# 3. account_status - does the account still exist.
+ACCOUNT_STATUS_ACTIVE = "active"
+ACCOUNT_STATUS_DEPROVISIONED = "deprovisioned"
+ACCOUNT_STATUS_UNKNOWN = "unknown"
+
+ACCOUNT_STATUSES = (
+    ACCOUNT_STATUS_ACTIVE,
+    ACCOUNT_STATUS_DEPROVISIONED,
+    ACCOUNT_STATUS_UNKNOWN,
+)
 
 
 def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
+
+
+def _account_status(active: bool | None) -> str:
+    """Account lifecycle, from the audit log's provision/deprovision events.
+
+    ``unknown`` rather than ``active`` is the honest default. Reading the audit log needs
+    ``read:audit_log``, a different scope from the billing permission the rest of the tool
+    runs on, and it degrades to a warning when refused - so presenting an unverified
+    account as active would turn a missing scope into a silent claim that someone is
+    still with the organisation.
+    """
+    if active is None:
+        return ACCOUNT_STATUS_UNKNOWN
+    return ACCOUNT_STATUS_ACTIVE if active else ACCOUNT_STATUS_DEPROVISIONED
+
+
+def _seat_status(seat: Any | None, licensed: bool, *, seat_roster_read: bool) -> str:
+    """What happened to the licence, as distinct from what the person did with it.
+
+    ``revoked`` is deliberately not inferred from a licence-export day set that stops
+    early: a partial export would be indistinguishable from a real revocation, and this
+    tool warns rather than guesses. A licence that lapsed mid-window still shows up, as
+    ``unlicensed_active_days``, wherever the person kept spending after it.
+    """
+    if seat is None:
+        return SEAT_STATUS_NONE
+    if not licensed:
+        # In the roster, but the record covers no day of this window - a seat assigned
+        # after it closed, or cancelled before it opened.
+        return SEAT_STATUS_INACTIVE
+
+    cancellation = to_date(getattr(seat, "pending_cancellation_date", None))
+    if cancellation is not None:
+        return (
+            SEAT_STATUS_PENDING_CANCELLATION
+            if cancellation > today_utc()
+            else SEAT_STATUS_REVOKED
+        )
+
+    sources = list(getattr(seat, "sources", None) or [])
+    if seat_roster_read and "copilot_seats" not in sources:
+        # The live seat roster was read and this person is not on it, yet an export
+        # evidenced their licence during the window: the seat has gone since.
+        return SEAT_STATUS_REVOKED
+    return SEAT_STATUS_ACTIVE
 
 
 def _seat_licensed_day_set(seat: Any, start: date | None, end: date | None) -> set[str] | None:
@@ -516,6 +594,9 @@ def user_report(
     filtered = apply_filters(rows, filters)
     ledger = getattr(roster, "ledger", None)
     seats: Mapping[str, Any] = getattr(roster, "seats", {}) or {}
+    # Tells "not on the live seat roster" apart from "the live seat roster was never
+    # read", which is the difference between a revoked seat and no evidence either way.
+    seat_roster_read = "copilot_seats" in list(getattr(roster, "sources", None) or [])
 
     # Roster membership alone is not entitlement. A record only proves the person held a
     # licence *in this window* if it covers at least one day of it, and that is only a
@@ -594,13 +675,13 @@ def user_report(
             base["saml_name_id"] = identity.saml_name_id
             base["scim_external_id"] = identity.scim_external_id
             base["emails"] = identity.emails
-            base["active"] = identity.active
+            base["account_active"] = identity.active
         else:
             base.setdefault("aliases", [])
             base.setdefault("saml_name_id", None)
             base.setdefault("scim_external_id", None)
             base.setdefault("emails", [])
-            base.setdefault("active", None)
+            base.setdefault("account_active", None)
 
         report_login = logins_seen.get(key)
         base["report_login"] = report_login
@@ -643,12 +724,9 @@ def user_report(
         # Working evidence, not a reported column: at enterprise scale this is a list per
         # user per day and it has already been reduced to the numbers above.
         base.pop("licensed_day_set", None)
-        if not licensed:
-            base["status"] = USER_STATUS_USAGE_UNLICENSED
-        elif bucket and credits:
-            base["status"] = USER_STATUS_LICENSED_ACTIVE
-        else:
-            base["status"] = USER_STATUS_LICENSED_IDLE
+        base["seat_status"] = _seat_status(seat, licensed, seat_roster_read=seat_roster_read)
+        base["user_status"] = USER_STATUS_ACTIVE if credits else USER_STATUS_INACTIVE
+        base["account_status"] = _account_status(base.get("account_active"))
         return base
 
     for key, seat in seats.items():
@@ -664,10 +742,22 @@ def user_report(
     entries.sort(key=lambda item: (-item["credits"], str(item.get("display_name") or "").lower()))
 
     licensed_total = sum(1 for e in entries if e["licensed"])
-    idle = [e for e in entries if e["status"] == USER_STATUS_LICENSED_IDLE]
-    unlicensed = [e for e in entries if e["status"] == USER_STATUS_USAGE_UNLICENSED]
+    licensed_inactive = [
+        e for e in entries if e["licensed"] and e["user_status"] == USER_STATUS_INACTIVE
+    ]
+    unlicensed_active = [
+        e for e in entries if not e["licensed"] and e["user_status"] == USER_STATUS_ACTIVE
+    ]
+    # A live, billed seat belonging to an account that no longer exists. The sharpest
+    # reclaim signal the tool can produce, and invisible while account state was an
+    # unlabelled boolean nobody reported.
+    licensed_deprovisioned = [
+        e
+        for e in entries
+        if e["licensed"] and e["account_status"] == ACCOUNT_STATUS_DEPROVISIONED
+    ]
     # Licensed people who were nonetheless active on a day their licence does not cover.
-    # Worth separating from usage_unlicensed, which is people with no licence at all.
+    # Worth separating from an absent licence, which is people with no licence at all.
     active_beyond_licence = [
         e for e in entries if e["licensed"] and e["unlicensed_active_days"]
     ]
@@ -675,9 +765,22 @@ def user_report(
     totals = {
         "users": len(entries),
         "licensed": licensed_total,
-        "licensed_active": licensed_total - len(idle),
-        "licensed_idle": len(idle),
-        "usage_unlicensed": len(unlicensed),
+        "licensed_active": licensed_total - len(licensed_inactive),
+        "licensed_inactive": len(licensed_inactive),
+        "unlicensed_active": len(unlicensed_active),
+        "licensed_deprovisioned": len(licensed_deprovisioned),
+        "seat_status_counts": {
+            value: sum(1 for e in entries if e["seat_status"] == value)
+            for value in SEAT_STATUSES
+        },
+        "user_status_counts": {
+            value: sum(1 for e in entries if e["user_status"] == value)
+            for value in USER_STATUSES
+        },
+        "account_status_counts": {
+            value: sum(1 for e in entries if e["account_status"] == value)
+            for value in ACCOUNT_STATUSES
+        },
         "identities_resolved": sum(1 for e in entries if e.get("identity_resolved")),
         "credits": round(sum(e["credits"] for e in entries), 6),
         "users_active_beyond_licence": len(active_beyond_licence),
@@ -698,6 +801,12 @@ def user_report(
             "licence removed mid-window, or usage that needed no seat - and the per-user "
             "unlicensed_active_days column says how many days each."
         )
+    if licensed_deprovisioned:
+        warnings.append(
+            f"{len(licensed_deprovisioned)} user(s) held a Copilot licence in this window "
+            "while their account was deprovisioned. Check whether those seats are still "
+            "being billed."
+        )
 
     log.info(
         "per-user report built",
@@ -705,7 +814,7 @@ def user_report(
         rows_in=len(rows),
         rows_kept=len(filtered),
         seats=len(seats),
-        **totals,
+        **{k: v for k, v in totals.items() if not isinstance(v, dict)},
     )
 
     return {
@@ -720,7 +829,9 @@ USER_CSV_COLUMNS = (
     "display_name",
     "login",
     "user_id",
-    "status",
+    "seat_status",
+    "user_status",
+    "account_status",
     "licensed",
     "credits",
     "licensed_days",

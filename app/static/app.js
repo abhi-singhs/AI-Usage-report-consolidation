@@ -11,6 +11,8 @@ const state = {
   filters: {},
   groupBy: [],
   userStatus: '',
+  seatStatus: '',
+  accountStatus: '',
   userSearch: '',
   token: '',
   today: '',
@@ -324,10 +326,23 @@ async function loadUsers() {
   renderUsers(data);
 }
 
+const SEAT_STATUS_LABELS = {
+  active: 'Licensed',
+  pending_cancellation: 'Pending cancellation',
+  revoked: 'Revoked',
+  inactive: 'Not licensed this window',
+  none: 'No licence',
+};
+
 const USER_STATUS_LABELS = {
-  licensed_active: 'Licensed, active',
-  licensed_idle: 'Licensed, zero usage',
-  usage_unlicensed: 'Usage, no licence',
+  active: 'Used credits',
+  inactive: 'Zero usage',
+};
+
+const ACCOUNT_STATUS_LABELS = {
+  active: 'Active',
+  deprovisioned: 'Deprovisioned',
+  unknown: 'Unknown',
 };
 
 function renderUsers(data) {
@@ -342,17 +357,22 @@ function renderUsers(data) {
     .join('');
 
   const t = data.totals || {};
+  const seat = t.seat_status_counts || {};
   $('user-totals').innerHTML = [
     tile(fmt(t.licensed), 'licences'),
-    tile(fmt(t.licensed_idle), 'zero-usage licences'),
+    tile(fmt(t.licensed_inactive), 'zero-usage licences'),
     tile(fmt(t.licensed_active), 'active licences'),
-    tile(fmt(t.usage_unlicensed), 'usage, no licence'),
+    tile(fmt(t.licensed_deprovisioned), 'licences, account gone'),
+    tile(fmt(seat.pending_cancellation), 'pending cancellation'),
+    tile(fmt(t.unlicensed_active), 'usage, no licence'),
     tile(fmt(t.identities_resolved), 'identities resolved'),
   ].join('');
 
   const search = state.userSearch.toLowerCase();
   const visible = users.filter((u) => {
-    if (state.userStatus && u.status !== state.userStatus) return false;
+    if (state.seatStatus && u.seat_status !== state.seatStatus) return false;
+    if (state.userStatus && u.user_status !== state.userStatus) return false;
+    if (state.accountStatus && u.account_status !== state.accountStatus) return false;
     if (!search) return true;
     return [u.display_name, u.login, u.report_login, u.saml_name_id, u.scim_external_id]
       .concat(u.aliases || [])
@@ -360,21 +380,23 @@ function renderUsers(data) {
   });
 
   const head = [
-    'user', 'login', 'status', 'credits', 'licensed days', 'active days',
+    'user', 'login', 'seat', 'usage', 'account', 'credits', 'licensed days', 'active days',
     'unlicensed days', 'organisations', 'plan', 'last activity',
   ];
   $('user-table').tHead.innerHTML =
-    `<tr>${head.map((h, i) => `<th class="${i >= 3 && i <= 6 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
+    `<tr>${head.map((h, i) => `<th class="${i >= 5 && i <= 8 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
 
   $('user-table').tBodies[0].innerHTML = visible
     .map((u) => {
       const renamed = u.identity_resolved
         ? ` <span class="pill" title="Reported as ${escapeHtml(u.report_login)}">renamed</span>`
         : '';
-      return `<tr class="status-${escapeHtml(u.status)}">
+      return `<tr class="seat-${escapeHtml(u.seat_status)} usage-${escapeHtml(u.user_status)} account-${escapeHtml(u.account_status)}">
         <td>${escapeHtml(u.display_name || '')}${renamed}</td>
         <td>${escapeHtml(u.login || '')}</td>
-        <td>${escapeHtml(USER_STATUS_LABELS[u.status] || u.status || '')}</td>
+        <td>${escapeHtml(SEAT_STATUS_LABELS[u.seat_status] || u.seat_status || '')}</td>
+        <td>${escapeHtml(USER_STATUS_LABELS[u.user_status] || u.user_status || '')}</td>
+        <td>${escapeHtml(ACCOUNT_STATUS_LABELS[u.account_status] || u.account_status || '')}</td>
         <td class="num">${fmt(u.credits)}</td>
         <td class="num">${fmt(u.licensed_days)}</td>
         <td class="num">${fmt(u.active_days)}</td>
@@ -594,8 +616,18 @@ $('reset-view').onclick = () => {
   loadResult().catch((err) => setError(err.message));
 };
 
+$('seat-status').onchange = (e) => {
+  state.seatStatus = e.target.value;
+  if (state.users) renderUsers(state.users);
+};
+
 $('user-status').onchange = (e) => {
   state.userStatus = e.target.value;
+  if (state.users) renderUsers(state.users);
+};
+
+$('account-status').onchange = (e) => {
+  state.accountStatus = e.target.value;
   if (state.users) renderUsers(state.users);
 };
 

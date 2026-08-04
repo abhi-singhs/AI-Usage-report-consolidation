@@ -44,10 +44,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Per-user view: every licence holder, including those with zero usage",
     )
     parser.add_argument(
-        "--status",
+        "--seat-status",
         default="",
-        help="With --users, keep only these statuses "
-        "(licensed_active, licensed_idle, usage_unlicensed; comma-separated)",
+        help="With --users, keep only these licence dispositions "
+        "(active, pending_cancellation, revoked, inactive, none; comma-separated)",
+    )
+    parser.add_argument(
+        "--user-status",
+        default="",
+        help="With --users, keep only these usage states (active, inactive; comma-separated)",
+    )
+    parser.add_argument(
+        "--account-status",
+        default="",
+        help="With --users, keep only these account states "
+        "(active, deprovisioned, unknown; comma-separated)",
     )
     parser.add_argument(
         "--no-roster",
@@ -126,9 +137,20 @@ def render_table(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _merge_warnings(*groups: Any) -> list[str]:
+    """Combine warning lists in order, keeping the first occurrence of each."""
+    merged: list[str] = []
+    for group in groups:
+        for warning in group or []:
+            if warning not in merged:
+                merged.append(warning)
+    return merged
+
+
 def render_users_table(result: dict[str, Any]) -> str:
     header = [
-        "user", "login", "status", "credits", "lic.days", "active days", "unlic.days", "org",
+        "user", "login", "seat", "usage", "account", "credits", "lic.days", "active days",
+        "unlic.days", "org",
     ]
     table = [header]
     for user in result.get("users") or []:
@@ -136,7 +158,9 @@ def render_users_table(result: dict[str, Any]) -> str:
             [
                 str(user.get("display_name") or ""),
                 str(user.get("login") or ""),
-                str(user.get("status") or ""),
+                str(user.get("seat_status") or ""),
+                str(user.get("user_status") or ""),
+                str(user.get("account_status") or ""),
                 f"{user.get('credits', 0):,.2f}",
                 str(user.get("licensed_days", 0)),
                 str(user.get("active_days", 0)),
@@ -150,7 +174,9 @@ def render_users_table(result: dict[str, Any]) -> str:
         [
             f"TOTAL ({totals.get('users', 0)} users)",
             "",
-            f"{totals.get('licensed_idle', 0)} idle",
+            "",
+            f"{totals.get('licensed_inactive', 0)} idle",
+            f"{totals.get('licensed_deprovisioned', 0)} deprov.",
             f"{totals.get('credits', 0):,.2f}",
             "",
             "",
@@ -163,7 +189,7 @@ def render_users_table(result: dict[str, Any]) -> str:
     lines = []
     for index, row in enumerate(table):
         cells = [
-            cell.ljust(widths[i]) if i in (0, 1, 2, 7) else cell.rjust(widths[i])
+            cell.ljust(widths[i]) if i in (0, 1, 2, 3, 4, 9) else cell.rjust(widths[i])
             for i, cell in enumerate(row)
         ]
         lines.append("  ".join(cells).rstrip())
@@ -288,13 +314,20 @@ async def run(args: argparse.Namespace) -> int:
         users = agg.user_report(
             collected.rows, collected.schema, collected.roster, filters=filters
         )
-        wanted = {s.strip() for s in args.status.split(",") if s.strip()}
-        if wanted:
-            users["users"] = [u for u in users["users"] if u.get("status") in wanted]
+        for field, raw in (
+            ("seat_status", args.seat_status),
+            ("user_status", args.user_status),
+            ("account_status", args.account_status),
+        ):
+            wanted = {s.strip() for s in raw.split(",") if s.strip()}
+            if wanted:
+                users["users"] = [u for u in users["users"] if u.get(field) in wanted]
         users["enterprise"] = collected.enterprise
         users["start_date"] = collected.start_date
         users["end_date"] = collected.end_date
-        users["warnings"] = collected.warnings
+        # Collection warnings and join warnings are different findings, so the run's
+        # must be added to the report's rather than replace them.
+        users["warnings"] = _merge_warnings(collected.warnings, users.get("warnings"))
         if args.format == "json":
             output = json.dumps(users, indent=2, default=str)
         elif args.format == "csv":

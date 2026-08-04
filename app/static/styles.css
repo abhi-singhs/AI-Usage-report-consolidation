@@ -182,9 +182,13 @@ pre {
 }
 .disclaimer strong { color: var(--amber); }
 
-/* licence roster */
-tbody tr.status-licensed_idle td:nth-child(3) { color: var(--amber); }
-tbody tr.status-usage_unlicensed td:nth-child(3) { color: var(--red, #f85149); }
+/* licence roster: seat, usage and account state are three separate columns */
+tbody tr.seat-pending_cancellation td:nth-child(3) { color: var(--amber); }
+tbody tr.seat-revoked td:nth-child(3),
+tbody tr.seat-inactive td:nth-child(3),
+tbody tr.seat-none td:nth-child(3) { color: var(--red, #f85149); }
+tbody tr.usage-inactive td:nth-child(4) { color: var(--amber); }
+tbody tr.account-deprovisioned td:nth-child(5) { color: var(--red, #f85149); }
 #user-table .pill { margin-left: 6px; font-size: 10px; vertical-align: middle; }
 #user-search { min-width: 220px; }
 

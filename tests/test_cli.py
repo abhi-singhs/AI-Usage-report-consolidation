@@ -161,21 +161,40 @@ def patched_roster(monkeypatch):
 def test_users_table_shows_idle_licence_holders(patched_roster, capsys):
     assert cli.main([*BASE_ARGS, "--users"]) == 0
     out = capsys.readouterr().out
-    assert "licensed_active" in out
-    assert "licensed_idle" in out
+    assert "seat" in out and "usage" in out and "account" in out
+    # ana used credits, bo held the same licence and used nothing.
+    assert "inactive" in out
     assert "bo" in out
 
 
-def test_users_status_filter(patched_roster, capsys):
-    assert cli.main([*BASE_ARGS, "--users", "--status", "licensed_idle", "--format", "json"]) == 0
+def test_users_status_filters(patched_roster, capsys):
+    assert (
+        cli.main([*BASE_ARGS, "--users", "--user-status", "inactive", "--format", "json"]) == 0
+    )
     body = json.loads(capsys.readouterr().out)
     assert [u["login"] for u in body["users"]] == ["bo"]
+
+    # The licence export evidenced both seats but neither is on the live seat roster,
+    # so both licences have gone since the window.
+    assert (
+        cli.main([*BASE_ARGS, "--users", "--seat-status", "revoked", "--format", "json"]) == 0
+    )
+    body = json.loads(capsys.readouterr().out)
+    assert sorted(u["login"] for u in body["users"]) == ["ana", "bo"]
+
+    assert (
+        cli.main(
+            [*BASE_ARGS, "--users", "--account-status", "deprovisioned", "--format", "json"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["users"] == []
 
 
 def test_users_csv_output(patched_roster, capsys):
     assert cli.main([*BASE_ARGS, "--users", "--format", "csv"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("display_name,login,user_id,status")
+    assert out.startswith("display_name,login,user_id,seat_status,user_status,account_status")
     assert "ana" in out and "bo" in out
 
 
