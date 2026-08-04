@@ -132,7 +132,7 @@ dimension found in the report (organization, repository, user, model, product, c
 per-column filters, and CSV/JSON downloads of either the rollup or the raw rows.
 
 **Licence holders** — the full roster joined onto usage, with independent *licence*, *usage* and
-*account* filters, a search box that also matches SCIM IDs and former logins, a **licence from**
+*account* filters, a search box that also matches SCIM IDs and former logins, an **assigned by**
 column naming the organisation or enterprise team the seat was granted through, and its own
 CSV/JSON download.
 
@@ -224,7 +224,18 @@ has gone. It gets its own total and its own warning.
 ### Where the licence came from
 
 A Copilot seat is granted either by an **organisation** or by an **enterprise team**, and the
-`licence from` column says which. Three fields carry it: `license_source` (the name),
+`assigned_by` column says which — one field, prefixed so the name is never ambiguous:
+
+```csv
+…,rows,organizations,assigned_by,plan_type,…
+ana,…,acme-eng,org:acme-eng,enterprise,…
+bo,…,,ent_team:Payments,enterprise,…
+dee,…,,,enterprise,…              ← nothing could say
+```
+
+Somebody attributed to several enterprise teams gets each one prefixed
+(`ent_team:platform; ent_team:Payments`), so every value in the field parses the same way. The JSON
+and the API keep the three underlying fields as well — `license_source` (the name),
 `license_source_type` (`organization` or `enterprise_team`) and `license_source_origin` (which piece
 of evidence decided it). First match wins:
 
@@ -492,7 +503,7 @@ app/
   roster.py         licence entitlement, the join and the licence source
   identity.py       the identity ledger: one person, however many logins
   audit_log.py      login history and seat grants from the enterprise audit log
-  enterprise_teams.py  the local enterprise team list behind "licence from"
+  enterprise_teams.py  the local enterprise team list behind "assigned by"
   engine.py         range vs per-day orchestration
   aggregate.py      schema detection, filters, per-day rollup
   jobs.py           job store, progress bus, persistence

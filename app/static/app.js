@@ -359,8 +359,9 @@ const LICENSE_SOURCE_ORIGIN_LABELS = {
 };
 
 // The name plus what kind of thing it is, because "acme-platform" alone does not say
-// whether a licence came through an organisation or an enterprise team.
-function licenceFrom(user) {
+// whether a licence came through an organisation or an enterprise team. The CSV says the
+// same thing as one `assigned_by` field, prefixed `org:` or `ent_team:`.
+function assignedBy(user) {
   const name = user.license_source || '';
   if (!name) return '';
   const kind = LICENSE_SOURCE_LABELS[user.license_source_type] || '';
@@ -403,14 +404,14 @@ function renderUsers(data) {
     if (state.accountStatus && u.account_status !== state.accountStatus) return false;
     if (!search) return true;
     return [u.display_name, u.login, u.report_login, u.saml_name_id, u.scim_external_id,
-      u.license_source]
+      u.license_source, u.assigned_by]
       .concat(u.aliases || [])
       .some((v) => String(v || '').toLowerCase().includes(search));
   });
 
   const head = [
     'user', 'login', 'seat', 'usage', 'account', 'credits', 'licensed days', 'active days',
-    'unlicensed days', 'organisations', 'licence from', 'plan', 'last activity',
+    'unlicensed days', 'organisations', 'assigned by', 'plan', 'last activity',
   ];
   $('user-table').tHead.innerHTML =
     `<tr>${head.map((h, i) => `<th class="${i >= 5 && i <= 8 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
@@ -431,7 +432,7 @@ function renderUsers(data) {
         <td class="num">${fmt(u.active_days)}</td>
         <td class="num">${u.unlicensed_active_days ? fmt(u.unlicensed_active_days) : ''}</td>
         <td>${escapeHtml((u.organizations || []).join(', '))}</td>
-        <td>${licenceFrom(u)}</td>
+        <td>${assignedBy(u)}</td>
         <td>${escapeHtml(u.plan_type || '')}</td>
         <td>${escapeHtml((u.last_activity_at || '').slice(0, 10))}</td>
       </tr>`;

@@ -60,6 +60,8 @@ first match wins: the organisation billed for the seat, then the local enterpris
 API only on request), then the seat's own enterprise `assigning_team`, then a
 `copilot.cfb_seat_added` audit event. Nothing left over is guessed — the column stays blank. Note
 the general `organizations` list must never feed this; only the *granting* organisation does.
+`aggregate.assigned_by` folds the name and its type into the single `assigned_by` field the CSV
+carries (`org:acme-eng` / `ent_team:Payments`); the JSON keeps the underlying fields as well.
 
 `user_report` is a **LEFT JOIN from roster onto usage** — the roster decides who appears, usage only
 decides their numbers. Statuses: `licensed_active`, `licensed_idle`, `usage_unlicensed`.

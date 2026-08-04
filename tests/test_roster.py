@@ -516,11 +516,11 @@ async def test_users_csv_lists_every_licence_holder():
     assert lines[0].startswith(
         "display_name,login,user_id,seat_status,user_status,account_status,licensed,credits"
     )
-    assert "organizations,license_source,license_source_type,license_source_origin" in lines[0]
+    assert "organizations,assigned_by" in lines[0]
     assert len(lines) == 4  # header + ana + bo + cy
     assert any(line.startswith("bo,bo,,revoked,inactive,unknown,True,0") for line in lines)
     # Every licence here was billed to an organisation, so that is what the column says.
-    assert all("acme,organization,granting_org" in line for line in lines[1:])
+    assert all("org:acme" in line for line in lines[1:])
 
 
 def test_user_report_without_a_roster_still_lists_usage():
@@ -1610,3 +1610,52 @@ async def test_usage_without_a_licence_has_no_licence_source():
 
     assert ana["licensed"] is False
     assert ana["license_source"] == ""
+
+
+def test_assigned_by_names_the_kind_of_thing_not_just_the_name():
+    """"Payments" alone cannot say whether it is an organisation or an enterprise team."""
+    assert agg.assigned_by("acme-eng", "organization") == "org:acme-eng"
+    assert agg.assigned_by("Payments", "enterprise_team") == "ent_team:Payments"
+    # Several teams: each one is prefixed, so every value in the field parses alike.
+    assert agg.assigned_by("platform; Payments", "enterprise_team") == (
+        "ent_team:platform; ent_team:Payments"
+    )
+    # Nothing could say, so the column stays empty rather than carrying a bare prefix.
+    assert agg.assigned_by("", "") == ""
+    assert agg.assigned_by("acme", "") == ""
+    assert agg.assigned_by(None, "organization") == ""
+
+
+@pytest.mark.asyncio
+async def test_the_users_csv_carries_one_assigned_by_column():
+    seatless = team_seat("dee", 4, team="Payments")
+    seatless.pop("assigning_team")
+
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        # Only ana's seat was billed to an organisation; bo's came through a team.
+        license_rows_for=lambda s, e: [
+            row for row in licence_rows(s, e) if row["username"] == "ana"
+        ],
+        seats=[seat("ana", 1), team_seat("bo", 2, team="Payments"), seatless],
+        enterprise_teams={"ent:platform": [{"login": "cy", "id": 3}]},
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    csv_text = agg.users_to_csv(report)
+
+    header = csv_text.splitlines()[0].split(",")
+    assert "assigned_by" in header
+    # The three underlying fields are still in the JSON, but the CSV carries one column.
+    assert "license_source" not in header
+    assert "license_source_type" not in header
+    assert "license_source_origin" not in header
+
+    by_login = {u["login"]: u for u in report["users"]}
+    assert by_login["ana"]["assigned_by"] == "org:acme"
+    assert by_login["bo"]["assigned_by"] == "ent_team:Payments"
+    assert by_login["dee"]["assigned_by"] == ""
+
+    rows = {line.split(",")[1]: line for line in csv_text.splitlines()[1:]}
+    assert "org:acme" in rows["ana"]
+    assert "ent_team:Payments" in rows["bo"]

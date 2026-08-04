@@ -430,7 +430,7 @@ def test_users_csv_download(roster_client):
     assert "users.csv" in response.headers["content-disposition"]
     body = response.text
     assert body.startswith("display_name,login,user_id,seat_status,user_status,account_status")
-    assert "license_source,license_source_type,license_source_origin" in body
+    assert "assigned_by" in body
     assert "bo,bo,2,active,inactive,unknown" in body
 
 

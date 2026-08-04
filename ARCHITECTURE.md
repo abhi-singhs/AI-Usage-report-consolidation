@@ -342,7 +342,7 @@ which is precisely what a months-old usage report needs.
 
 The four sources above answer *whether* somebody held a licence. A fifth answers *where it came
 from*, because a Copilot seat is granted either by an organisation or by an **enterprise team**, and
-"licence from" is a reclaim question: you cancel a seat wherever it was granted.
+"assigned by" is a reclaim question: you cancel a seat wherever it was granted.
 
 ```
 GET /enterprises/{enterprise}/teams                        → [{id, name, slug: "ent:platform", …}]
@@ -574,7 +574,10 @@ actually said), `identity_resolved` (whether that differed from the canonical lo
 `saml_name_id`, `scim_external_id` — so a row shown under a different name than the report used can
 be audited rather than taken on faith. It carries licence provenance too: `license_source`,
 `license_source_type` and `license_source_origin`, settled by
-[the order of precedence](#the-order-of-precedence).
+[the order of precedence](#the-order-of-precedence), plus `assigned_by` — the first two folded into
+one prefixed field (`org:acme-eng`, `ent_team:Payments`) because a spreadsheet column holding bare
+names cannot say which kind of thing it is naming. That is the only form the CSV carries; the JSON
+keeps all four.
 
 Totals include `licensed`, `licensed_active`, `licensed_inactive`, `unlicensed_active`,
 `licensed_deprovisioned` and `identities_resolved`, plus a full breakdown per axis in
@@ -639,7 +642,7 @@ Progress goes to stderr and data to stdout. Exit codes: `0` success, `1` API/rep
 
 A dependency-free page: month picker, live SSE progress with a rate-limit meter, per-day chart and
 table with group-by, and a **Licence holders** tab with independent licence, usage and account
-filters, a **licence from** column naming the organisation or enterprise team behind each seat, and
+filters, an **assigned by** column naming the organisation or enterprise team behind each seat, and
 a search box that also matches SCIM IDs, former logins and the licence source.
 
 ---

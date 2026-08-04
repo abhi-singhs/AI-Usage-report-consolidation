@@ -170,7 +170,8 @@ def test_users_table_shows_idle_licence_holders(patched_roster, capsys):
 def test_users_table_says_where_each_licence_came_from(patched_roster, capsys):
     assert cli.main([*BASE_ARGS, "--users"]) == 0
     out = capsys.readouterr().out
-    assert "licence from" in out
+    assert "assigned by" in out
+    assert "org:acme" in out
 
 
 def test_the_enterprise_team_list_can_be_skipped(patched_roster, capsys):
@@ -208,7 +209,7 @@ def test_users_csv_output(patched_roster, capsys):
     assert cli.main([*BASE_ARGS, "--users", "--format", "csv"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("display_name,login,user_id,seat_status,user_status,account_status")
-    assert "license_source,license_source_type,license_source_origin" in out
+    assert "organizations,assigned_by" in out
     assert "ana" in out and "bo" in out
 
 

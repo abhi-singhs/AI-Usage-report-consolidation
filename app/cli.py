@@ -160,7 +160,7 @@ def _merge_warnings(*groups: Any) -> list[str]:
 def render_users_table(result: dict[str, Any]) -> str:
     header = [
         "user", "login", "seat", "usage", "account", "credits", "lic.days", "active days",
-        "unlic.days", "org", "licence from",
+        "unlic.days", "org", "assigned by",
     ]
     table = [header]
     for user in result.get("users") or []:
@@ -176,7 +176,7 @@ def render_users_table(result: dict[str, Any]) -> str:
                 str(user.get("active_days", 0)),
                 str(user.get("unlicensed_active_days", 0) or ""),
                 ", ".join(user.get("organizations") or []),
-                str(user.get("license_source") or ""),
+                str(user.get("assigned_by") or ""),
             ]
         )
 

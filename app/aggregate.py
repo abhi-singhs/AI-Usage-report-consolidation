@@ -518,6 +518,30 @@ LICENSE_SOURCE_TYPES = (
     LICENSE_SOURCE_UNKNOWN,
 )
 
+# How each kind of licence source is spelled in the single `assigned_by` column. The
+# prefix is what keeps one column readable *and* machine-sortable: "acme-eng" and
+# "Payments" say nothing on their own about which of the two things they name.
+LICENSE_SOURCE_PREFIXES = {
+    LICENSE_SOURCE_ORG: "org",
+    LICENSE_SOURCE_TEAM: "ent_team",
+}
+
+
+def assigned_by(source: Any, source_type: Any) -> str:
+    """One field naming what granted the licence: ``org:acme`` or ``ent_team:Payments``.
+
+    Empty when no source could say, rather than a bare name that leaves a reader guessing
+    which kind of thing it is. A person attributed to several enterprise teams gets each
+    one prefixed - ``ent_team:a; ent_team:b`` - so every value in the field parses the
+    same way.
+    """
+    prefix = LICENSE_SOURCE_PREFIXES.get(str(source_type or ""))
+    text = str(source or "").strip()
+    if not prefix or not text:
+        return ""
+    names = [name.strip() for name in text.split(";") if name.strip()]
+    return "; ".join(f"{prefix}:{name}" for name in names)
+
 
 def _blank_user(measures: Sequence[str]) -> dict[str, Any]:
     return {"rows": 0, "credits": 0.0, "days": set(), "measures": {m: 0.0 for m in measures}}
@@ -745,6 +769,9 @@ def user_report(
         base["seat_status"] = _seat_status(seat, licensed, seat_roster_read=seat_roster_read)
         base["user_status"] = USER_STATUS_ACTIVE if credits else USER_STATUS_INACTIVE
         base["account_status"] = _account_status(base.get("account_active"))
+        base["assigned_by"] = assigned_by(
+            base.get("license_source"), base.get("license_source_type")
+        )
         return base
 
     for key, seat in seats.items():
@@ -861,9 +888,7 @@ USER_CSV_COLUMNS = (
     "unlicensed_active_days",
     "rows",
     "organizations",
-    "license_source",
-    "license_source_type",
-    "license_source_origin",
+    "assigned_by",
     "plan_type",
     "seat_created_at",
     "pending_cancellation_date",
