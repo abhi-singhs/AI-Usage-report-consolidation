@@ -285,12 +285,21 @@ days  = max(0, (last - first).days + 1)
 **Pending cancellation is a billing-cycle boundary, not a window event.** A seat marked for
 cancellation reports the end of the *current* billing cycle — for monthly billing, the last day of
 the month the report is run in. So a report for a past month would otherwise print `2026-08-31`
-against July and read as a licence that ended inside it. The date is stored as a plain date (the API
-returns a timestamp) and carried in one column, `pending_cancellation_date`; the per-user report adds
-`pending_cancellation_after_window` when it falls beyond `window_end`, and the users CSV and the
-browser table render that as `2026-08-31 (after window)`. The arithmetic above is unaffected — the
-`min` already clamped it — so this changes what is *reported*, never what is counted. JSON consumers
-keep the plain ISO date plus the boolean.
+against July and read as a licence that ended inside it. The reported date is therefore the end of
+the **first month the window covers**: `2026-07-31` for a July window, `2026-06-30` for
+`2026-06-15 → 2026-08-10`. One rule, not two — a cancellation that genuinely lands inside the window
+is reported the same way, because the column names the billing cycle the report is about rather than
+the day a seat happened to stop.
+
+The raw date is stored as a plain date (the API returns a timestamp) in `pending_cancellation_date`;
+`pending_cancellation_cycle_end` carries the reported one, and `pending_cancellation_after_window`
+still records whether the raw date fell beyond `window_end`. The users CSV and the browser table
+render the cycle end in their single licence-end column, the browser keeping the raw date in the
+cell's tooltip when the two differ. When the raw value will not parse, or the window itself did not,
+there is no billing month to name and the API's own value is passed through untouched.
+
+This changes what is *reported*, never what is counted: the arithmetic above, `_seat_covers_window`
+and `seat_status` all keep reading the raw date, and the `min` already clamped it.
 
 Every run also writes a raw snapshot to `out/identity/seats-<slug>-<date>.json`. The seats API is a
 point-in-time view with no history, so these snapshots are what make past months reconstructable
@@ -539,12 +548,13 @@ independently.
 export would be indistinguishable from a real revocation. A licence that lapsed mid-window shows up
 instead as `unlicensed_active_days`, wherever the person kept spending after it.
 
-`pending_cancellation` and `pending_cancellation_after_window` measure the same date against two
-different axes and are not interchangeable. `seat_status` asks whether the cancellation is still
-ahead of *today* — the question "is this seat still going to stop"; the reported column asks whether
-it falls inside the *reported window* — the question "does this date belong to the month I am
-reading". A July report run in August routinely shows both: `pending_cancellation`, dated
-`2026-08-31 (after window)`.
+`pending_cancellation` and the reported cancellation date answer two different questions and are not
+interchangeable. `seat_status` reads the *raw* seats-API date and asks whether the cancellation is
+still ahead of *today* — "is this seat still going to stop". The reported column names the billing
+month the report is *about* — "which cycle does this belong to". A July report run in August
+routinely shows both: `pending_cancellation`, dated `2026-07-31`, from a raw `2026-08-31`. Deriving
+`seat_status` from the reported date instead would flip every past-month report to `revoked`, since
+that date is by definition already behind us.
 
 The "not on the live seat roster" half of `revoked` needs `roster.sources` as well as the record —
 absence is only evidence when the seats API was actually read. When it was not, the entry stays

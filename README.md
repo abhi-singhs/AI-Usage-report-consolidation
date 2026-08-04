@@ -229,11 +229,13 @@ has gone. It gets its own total and its own warning.
 
 The seats API reports a pending cancellation as the end of the **current billing cycle** — for
 monthly billing, the last day of the month you run the report in. Against a past window that date
-belongs to a different month, so the licence-end column marks it: `2026-08-31 (after window)`. A
-cancellation that genuinely falls inside the window is shown plainly. The two are different
-questions: `seat_status` asks whether the cancellation is still ahead of *today*, the column marks
-whether the date falls inside the *reported window*. Neither changes `licensed_days`, which is
-always clamped to the window.
+belongs to a different month, so the licence-end column reports the end of the month the **window**
+covers instead: a July 2026 report reads `2026-07-31` whatever the API said, and a range that opens
+in June reads `2026-06-30`. Only the reported date changes. `seat_status` still asks whether the
+raw cancellation is ahead of *today*, so a seat scheduled to stop still reads
+`pending_cancellation`, and `licensed_days` still comes from the raw date clamped to the window.
+JSON keeps both: `pending_cancellation_date` as the API gave it, `pending_cancellation_cycle_end`
+as reported.
 
 ### Where the licence came from
 
