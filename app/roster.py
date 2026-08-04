@@ -714,8 +714,10 @@ async def build_roster(
                     observed += 1
                     if event.get("old_login"):
                         renames += 1
-                if pull.events:
-                    roster.sources.append("audit_log")
+                # Recorded whenever the log was actually readable, events or not. A quiet
+                # audit log is still an answer - it is the difference between "nobody was
+                # deprovisioned in the lookback" and "nobody could check".
+                roster.sources.append("audit_log")
                 if pull.failures:
                     roster.warnings.append(
                         "Part of the audit log could not be read, so some login history "
