@@ -218,6 +218,14 @@ A licence that is `seat_status: active` while the account is `account_status: de
 clearest thing this report can tell you: you are still paying for a seat belonging to somebody who
 has gone. It gets its own total and its own warning.
 
+The seats API reports a pending cancellation as the end of the **current billing cycle** — for
+monthly billing, the last day of the month you run the report in. Against a past window that date
+belongs to a different month, so the licence-end column marks it: `2026-08-31 (after window)`. A
+cancellation that genuinely falls inside the window is shown plainly. The two are different
+questions: `seat_status` asks whether the cancellation is still ahead of *today*, the column marks
+whether the date falls inside the *reported window*. Neither changes `licensed_days`, which is
+always clamped to the window.
+
 A raw seat snapshot is written to `out/identity/seats-<enterprise>-<date>.json` on every run.
 The seats API is a point-in-time view, so these snapshots are what let you reconstruct a roster
 for a month you did not have the tool running. If you need to backfill further, the enterprise
