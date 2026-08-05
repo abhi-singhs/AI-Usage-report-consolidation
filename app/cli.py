@@ -159,8 +159,8 @@ def _merge_warnings(*groups: Any) -> list[str]:
 
 def render_users_table(result: dict[str, Any]) -> str:
     header = [
-        "user", "login", "seat", "usage", "account", "credits", "lic.days", "active days",
-        "unlic.days", "org", "assigned by",
+        "user", "login", "seat", "usage", "account", "revoked", "credits", "lic.days",
+        "active days", "unlic.days", "org", "assigned by",
     ]
     table = [header]
     for user in result.get("users") or []:
@@ -171,6 +171,7 @@ def render_users_table(result: dict[str, Any]) -> str:
                 str(user.get("seat_status") or ""),
                 str(user.get("user_status") or ""),
                 str(user.get("account_status") or ""),
+                str(user.get("user_revoked_date") or ""),
                 f"{user.get('credits', 0):,.2f}",
                 str(user.get("licensed_days", 0)),
                 str(user.get("active_days", 0)),
@@ -188,6 +189,7 @@ def render_users_table(result: dict[str, Any]) -> str:
             "",
             f"{totals.get('licensed_inactive', 0)} idle",
             f"{totals.get('licensed_deprovisioned', 0)} deprov.",
+            "",
             f"{totals.get('credits', 0):,.2f}",
             "",
             "",
@@ -201,7 +203,7 @@ def render_users_table(result: dict[str, Any]) -> str:
     lines = []
     for index, row in enumerate(table):
         cells = [
-            cell.ljust(widths[i]) if i in (0, 1, 2, 3, 4, 9, 10) else cell.rjust(widths[i])
+            cell.ljust(widths[i]) if i in (0, 1, 2, 3, 4, 5, 10, 11) else cell.rjust(widths[i])
             for i, cell in enumerate(row)
         ]
         lines.append("  ".join(cells).rstrip())

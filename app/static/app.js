@@ -410,11 +410,12 @@ function renderUsers(data) {
   });
 
   const head = [
-    'user', 'login', 'seat', 'usage', 'account', 'credits', 'licensed days', 'active days',
-    'unlicensed days', 'organisations', 'assigned by', 'plan', 'licence ends', 'last activity',
+    'user', 'login', 'seat', 'usage', 'account', 'revoked', 'credits', 'licensed days',
+    'active days', 'unlicensed days', 'organisations', 'assigned by', 'plan', 'licence ends',
+    'last activity',
   ];
   $('user-table').tHead.innerHTML =
-    `<tr>${head.map((h, i) => `<th class="${i >= 5 && i <= 8 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
+    `<tr>${head.map((h, i) => `<th class="${i >= 6 && i <= 9 ? 'num' : ''}">${escapeHtml(h)}</th>`).join('')}</tr>`;
 
   $('user-table').tBodies[0].innerHTML = visible
     .map((u) => {
@@ -433,6 +434,7 @@ function renderUsers(data) {
         <td>${escapeHtml(SEAT_STATUS_LABELS[u.seat_status] || u.seat_status || '')}</td>
         <td>${escapeHtml(USER_STATUS_LABELS[u.user_status] || u.user_status || '')}</td>
         <td>${escapeHtml(ACCOUNT_STATUS_LABELS[u.account_status] || u.account_status || '')}</td>
+        <td>${escapeHtml(u.user_revoked_date || '')}</td>
         <td class="num">${fmt(u.credits)}</td>
         <td class="num">${fmt(u.licensed_days)}</td>
         <td class="num">${fmt(u.active_days)}</td>
