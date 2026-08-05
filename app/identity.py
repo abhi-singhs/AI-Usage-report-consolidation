@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -36,6 +36,54 @@ _PLACEHOLDER = {"ghost", "unknown", "deleted user", "n/a", "-", ""}
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def to_iso_date(value: Any) -> str | None:
+    """A plain UTC ``YYYY-MM-DD`` from whatever an audit event calls a timestamp.
+
+    The audit log serves epoch milliseconds - as a number or as a digit string, in either
+    of two fields - but has carried ISO strings before, so both are accepted here rather
+    than assumed anywhere upstream. Anything unreadable returns ``None``: an absent date
+    is a fact this tool is willing to report, an invented one is not.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if not re.fullmatch(r"\d+(?:\.\d+)?", text):
+            try:
+                return date.fromisoformat(text[:10]).isoformat()
+            except ValueError:
+                pass
+            try:
+                return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+            except ValueError:
+                return None
+        number = float(text)
+
+    # Milliseconds are what the audit log actually sends; seconds are accepted because a
+    # 10-digit epoch is unambiguous and cheap to tolerate.
+    seconds = number / 1000 if number >= 1e11 else number
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).date().isoformat()
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def audit_event_date(event: Mapping[str, Any]) -> str | None:
+    """The day an audit event happened, from whichever timestamp field it carries."""
+    for name in ("@timestamp", "created_at"):
+        parsed = to_iso_date(event.get(name))
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def is_opaque_login(login: Any) -> bool:
@@ -99,6 +147,10 @@ class Identity:
     aliases: list[str] = field(default_factory=list)
     organizations: list[str] = field(default_factory=list)
     active: bool | None = None
+    # The day the account was deprovisioned, ``YYYY-MM-DD``, from the audit event that set
+    # ``active = False``. Qualifies that flag rather than standing on its own: it is only
+    # ever set alongside a deprovision, and cleared by a later re-provision.
+    deprovisioned_at: str | None = None
     sources: list[str] = field(default_factory=list)
     first_seen: str = field(default_factory=now_iso)
     last_seen: str = field(default_factory=now_iso)
@@ -146,6 +198,7 @@ class Identity:
             "aliases": list(self.aliases),
             "organizations": list(self.organizations),
             "active": self.active,
+            "deprovisioned_at": self.deprovisioned_at,
             "sources": list(self.sources),
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
@@ -165,6 +218,7 @@ class Identity:
             aliases=list(payload.get("aliases") or []),
             organizations=list(payload.get("organizations") or []),
             active=payload.get("active"),
+            deprovisioned_at=payload.get("deprovisioned_at") or None,
             sources=list(payload.get("sources") or []),
             first_seen=str(payload.get("first_seen") or now_iso()),
             last_seen=str(payload.get("last_seen") or now_iso()),
@@ -187,6 +241,14 @@ class Identity:
         self.scim_external_id = other.scim_external_id or self.scim_external_id
         if other.active is not None:
             self.active = other.active
+            # The date only means anything while the account is gone. Audit events replay
+            # oldest-first, so a later re-provision clearing it is the whole point: an
+            # account that came back is not in a removed state and must not carry a date.
+            self.deprovisioned_at = (
+                None if other.active else (other.deprovisioned_at or self.deprovisioned_at)
+            )
+        elif other.deprovisioned_at and not self.deprovisioned_at:
+            self.deprovisioned_at = other.deprovisioned_at
         _merge_list(self.emails, other.emails)
         _merge_list(self.aliases, other.aliases)
         _merge_list(self.organizations, other.organizations)
@@ -614,8 +676,12 @@ def from_audit_event(event: Mapping[str, Any]) -> Identity | None:
     emails = [str(idp_username)] if idp_username and "@" in str(idp_username) else []
 
     active: bool | None = None
+    deprovisioned_at: str | None = None
     if action == "external_identity.deprovision":
         active = False
+        # When the account went. The event's time of day is dropped: what a reader wants
+        # from this is a day, and the report carries it as one.
+        deprovisioned_at = audit_event_date(event)
     elif action == "external_identity.provision":
         active = True
 
@@ -632,6 +698,7 @@ def from_audit_event(event: Mapping[str, Any]) -> Identity | None:
         emails=emails,
         aliases=aliases,
         active=active,
+        deprovisioned_at=deprovisioned_at,
         sources=["audit_log"],
     )
 
@@ -653,10 +720,12 @@ def from_usage_login(login: Any) -> Identity | None:
 __all__ = [
     "Identity",
     "Ledger",
+    "audit_event_date",
     "is_opaque_login",
     "from_seat",
     "from_consumed_license",
     "from_audit_event",
     "from_usage_login",
     "now_iso",
+    "to_iso_date",
 ]

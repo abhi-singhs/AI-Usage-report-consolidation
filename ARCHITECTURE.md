@@ -330,7 +330,8 @@ GET /enterprises/{enterprise}/audit-log
 
 Four actions are pulled, each as its own query: `user.rename`, `external_identity.provision`,
 `external_identity.deprovision` and `external_identity.update`. Events are sorted oldest-first
-before being fed to the ledger, so "latest observation wins" holds for name and active state.
+before being fed to the ledger, so "latest observation wins" holds for name and active state — and
+for `deprovisioned_at`, the day a deprovision happened, read off the same `@timestamp`.
 
 Three properties of this endpoint shape the implementation:
 
@@ -436,11 +437,16 @@ The stable identifiers are the numeric GitHub user ID, the SAML NameID and the S
 
 ```python
 Identity(user_id, login, name, saml_name_id, scim_id, scim_external_id,
-         emails, aliases, organizations, active, sources, first_seen, last_seen)
+         emails, aliases, organizations, active, deprovisioned_at, sources,
+         first_seen, last_seen)
 ```
 
 `aliases` accumulates every login ever seen for that person, which is what makes a historical
 report row resolvable years later.
+
+`deprovisioned_at` qualifies `active` rather than standing alone: it holds the day a
+`external_identity.deprovision` event fired, as a UTC `YYYY-MM-DD`, and a later provision clears
+it. It is what the per-user report's `user_revoked_date` column carries.
 
 `Identity.key` is the first present of `id:{user_id}` → `saml:` → `scim:{externalId}` →
 `scimid:` → `login:`. It can **upgrade** when a stronger identifier is learned later, so records get
@@ -581,6 +587,18 @@ scope into a claim that nobody has left.
 `account_status: deprovisioned` alongside `seat_status: active` is the sharpest finding the tool can
 produce — a live, billed seat belonging to an account that no longer exists — so it gets its own
 total and its own warning.
+
+`user_revoked_date` dates that finding. The deprovision event already carries the moment it
+happened, in `@timestamp` (epoch milliseconds; `created_at` is accepted too), and
+`identity.from_audit_event` records it on the ledger as `deprovisioned_at`, a plain UTC
+`YYYY-MM-DD` — the time of day is dropped because what a reader wants from the column is a day.
+It is kept in lockstep with `identity.active`: set only by a deprovision, and cleared by a later
+re-provision, because events replay oldest-first and an account that came back is not in a removed
+state. `user_report` reports it only where `account_status` is `deprovisioned`, so the column can
+never contradict the status beside it, and it is left blank rather than inferred from anything
+else. That bounds it to `AUDIT_LOOKBACK_DAYS`: somebody who left before the lookback can still read
+`deprovisioned` on other evidence while the date stays empty. It is deliberately not derived from
+`pending_cancellation_date`, which is a *seat* ending — a different fact, with its own column.
 
 "Held a licence" means *during the reported window*, not *today*: a roster record only counts as
 licensed if it covers at least one day of the window (`licensed_days > 0`), and a record that

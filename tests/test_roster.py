@@ -514,11 +514,13 @@ async def test_users_csv_lists_every_licence_holder():
 
     lines = csv_text.strip().splitlines()
     assert lines[0].startswith(
-        "display_name,login,user_id,seat_status,user_status,account_status,licensed,credits"
+        "display_name,login,user_id,seat_status,user_status,account_status,"
+        "user_revoked_date,licensed,credits"
     )
     assert "organizations,assigned_by" in lines[0]
     assert len(lines) == 4  # header + ana + bo + cy
-    assert any(line.startswith("bo,bo,,revoked,inactive,unknown,True,0") for line in lines)
+    # Nobody was deprovisioned here, so the revoked-date cell is empty for all of them.
+    assert any(line.startswith("bo,bo,,revoked,inactive,unknown,,True,0") for line in lines)
     # Every licence here was billed to an organisation, so that is what the column says.
     assert all("org:acme" in line for line in lines[1:])
 
@@ -1575,6 +1577,98 @@ async def test_an_unreadable_audit_log_leaves_the_account_status_unknown():
     assert {u["account_status"] for u in report["users"]} == {"unknown"}
     assert report["totals"]["licensed_deprovisioned"] == 0
     assert any("read:audit_log" in w for w in result.warnings)
+    # Nothing could be read, so nothing is asserted about when anybody left either.
+    assert {u["user_revoked_date"] for u in report["users"]} == {""}
+
+
+# ------------------------------------------------------------ when the account went
+#
+# The deprovision event that sets account_status already carries the day it happened.
+# One column reports it, for deprovisioned users and nobody else.
+
+
+def test_a_deprovision_event_records_the_day_the_account_went():
+    ledger = ident.Ledger()
+    ledger.observe(
+        ident.from_audit_event(
+            identity_event("external_identity.deprovision", login="bo", user_id=2)
+        )
+    )
+
+    bo = ledger.resolve("bo")
+    assert bo is not None
+    assert bo.active is False
+    # 1_780_000_000_000ms, the fixture's timestamp, is this day in UTC.
+    assert bo.deprovisioned_at == "2026-05-28"
+
+
+def test_a_reprovisioned_account_carries_no_revocation_date():
+    """Somebody who came back is not in a removed state, so the old date must go."""
+    ledger = ident.Ledger()
+    ledger.observe(
+        ident.from_audit_event(
+            identity_event("external_identity.deprovision", login="bo", user_id=2)
+        )
+    )
+    ledger.observe(
+        ident.from_audit_event(
+            identity_event(
+                "external_identity.provision", login="bo", user_id=2, ts=1_781_000_000_000
+            )
+        )
+    )
+
+    bo = ledger.resolve("bo")
+    assert bo is not None
+    assert bo.active is True
+    assert bo.deprovisioned_at is None
+
+
+def test_a_revocation_date_survives_a_saved_and_reloaded_ledger(tmp_path):
+    ledger = ident.Ledger()
+    ledger.observe(
+        ident.from_audit_event(
+            identity_event("external_identity.deprovision", login="bo", user_id=2)
+        )
+    )
+    ledger.save("acme", tmp_path)
+
+    reloaded = ident.Ledger.load("acme", tmp_path).resolve("bo")
+    assert reloaded is not None
+    assert reloaded.deprovisioned_at == "2026-05-28"
+
+
+@pytest.mark.asyncio
+async def test_the_revoked_date_is_reported_for_deprovisioned_users_only():
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1), seat("bo", 2)],
+        audit_events=[
+            identity_event("external_identity.provision", login="ana", user_id=1),
+            identity_event(
+                "external_identity.deprovision", login="bo", user_id=2, ts=1_780_100_000_000  # 2026-05-30 UTC
+            ),
+        ],
+    )
+    result = await collect(
+        BASE, "acme", *WINDOW, mode="range", transport=api.transport()
+    )
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    by_login = {u["login"]: u for u in report["users"]}
+
+    assert by_login["bo"]["account_status"] == "deprovisioned"
+    assert by_login["bo"]["user_revoked_date"] == "2026-05-30"
+    # Still here, so there is nothing to date.
+    assert by_login["ana"]["account_status"] == "active"
+    assert by_login["ana"]["user_revoked_date"] == ""
+
+    csv_text = agg.users_to_csv(report)
+    assert "user_revoked_date" in csv_text.splitlines()[0]
+    assert any(
+        line.startswith("bo,bo,2,active,") and "deprovisioned,2026-05-30," in line
+        for line in csv_text.splitlines()
+    )
 
 
 # ------------------------------------------------------- where a licence came from

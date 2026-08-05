@@ -188,7 +188,9 @@ tbody tr.seat-revoked td:nth-child(3),
 tbody tr.seat-inactive td:nth-child(3),
 tbody tr.seat-none td:nth-child(3) { color: var(--red, #f85149); }
 tbody tr.usage-inactive td:nth-child(4) { color: var(--amber); }
-tbody tr.account-deprovisioned td:nth-child(5) { color: var(--red, #f85149); }
+/* account state and the date it changed: the revoked date only exists for a gone account */
+tbody tr.account-deprovisioned td:nth-child(5),
+tbody tr.account-deprovisioned td:nth-child(6) { color: var(--red, #f85149); }
 #user-table .pill { margin-left: 6px; font-size: 10px; vertical-align: middle; }
 #user-search { min-width: 220px; }
 

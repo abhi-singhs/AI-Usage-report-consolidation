@@ -227,6 +227,21 @@ A licence that is `seat_status: active` while the account is `account_status: de
 clearest thing this report can tell you: you are still paying for a seat belonging to somebody who
 has gone. It gets its own total and its own warning.
 
+**`user_revoked_date`** says *when* they went — the day of the `external_identity.deprovision`
+event, as a plain date:
+
+```csv
+…,seat_status,user_status,account_status,user_revoked_date,licensed,…
+ana,…,active,active,active,,True,…              ← still here, nothing to date
+bo,…,active,inactive,deprovisioned,2026-05-30,True,…
+```
+
+It is only ever filled for `account_status: deprovisioned`, and it is blank rather than guessed
+when no event says otherwise — a deprovision that happened before `AUDIT_LOOKBACK_DAYS`, or an
+audit log that could not be read at all. Somebody deprovisioned and later re-provisioned reads
+`active` with no date: they are not in a removed state. This is not the same question as the
+licence-end column below, which is about a *seat* stopping rather than an *account* being removed.
+
 The seats API reports a pending cancellation as the end of the **current billing cycle** — for
 monthly billing, the last day of the month you run the report in. Against a past window that date
 belongs to a different month, so the licence-end column marks it: `2026-08-31 (after window)`. A

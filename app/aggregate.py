@@ -728,12 +728,14 @@ def user_report(
             base["scim_external_id"] = identity.scim_external_id
             base["emails"] = identity.emails
             base["account_active"] = identity.active
+            base["user_revoked_date"] = identity.deprovisioned_at or ""
         else:
             base.setdefault("aliases", [])
             base.setdefault("saml_name_id", None)
             base.setdefault("scim_external_id", None)
             base.setdefault("emails", [])
             base.setdefault("account_active", None)
+            base.setdefault("user_revoked_date", "")
 
         report_login = logins_seen.get(key)
         base["report_login"] = report_login
@@ -792,6 +794,11 @@ def user_report(
             seated="copilot_seats" in seat_sources,
             audit_log_read=audit_log_read,
         )
+        # The date qualifies the account status, so it never contradicts it: a person the
+        # audit log deprovisioned and something later re-provisioned reads `active` here,
+        # and a stale date beside that would be read as a revocation that never stuck.
+        if base["account_status"] != ACCOUNT_STATUS_DEPROVISIONED:
+            base["user_revoked_date"] = ""
         base["assigned_by"] = assigned_by(
             base.get("license_source"), base.get("license_source_type")
         )
@@ -904,6 +911,7 @@ USER_CSV_COLUMNS = (
     "seat_status",
     "user_status",
     "account_status",
+    "user_revoked_date",
     "licensed",
     "credits",
     "licensed_days",
