@@ -421,13 +421,11 @@ function renderUsers(data) {
       const renamed = u.identity_resolved
         ? ` <span class="pill" title="Reported as ${escapeHtml(u.report_login)}">renamed</span>`
         : '';
-      // A cancellation takes effect at the end of a billing month, and the reported one
-      // is the end of the month this window is about - not the cycle that happened to be
-      // current when the seat roster was read. The raw API date stays in the tooltip.
-      const raw = String(u.pending_cancellation_date || '').slice(0, 10);
-      const cancels = escapeHtml(String(u.pending_cancellation_cycle_end || raw).slice(0, 10));
-      const cancelCell = cancels && raw && raw !== cancels
-        ? `<span title="Seats API reported ${escapeHtml(raw)}, the end of the billing cycle current when it was read">${cancels}</span>`
+      // The seat roster is a snapshot of today, so a pending cancellation is often the
+      // end of the current billing cycle rather than an event inside the reported window.
+      const cancels = escapeHtml((u.pending_cancellation_date || '').slice(0, 10));
+      const cancelCell = cancels && u.pending_cancellation_after_window
+        ? `${cancels} <span class="pill" title="The seat roster is a snapshot of today; this cancellation falls after the reported window">after window</span>`
         : cancels;
       return `<tr class="seat-${escapeHtml(u.seat_status)} usage-${escapeHtml(u.user_status)} account-${escapeHtml(u.account_status)}">
         <td>${escapeHtml(u.display_name || '')}${renamed}</td>
