@@ -210,7 +210,7 @@ at once.
 | Value | Meaning |
 | --- | --- |
 | `active` | Provisioned in the identity provider, or holding a live Copilot seat with no deprovision on record |
-| `deprovisioned` | The person has left, or their access was removed |
+| `deprovisioned` | The person's **account** has gone from the identity provider |
 | `unknown` | No evidence either way — including when the audit log could not be read |
 
 Those events only fire when somebody is provisioned or deprovisioned, and the audit log is only
@@ -223,24 +223,47 @@ could not be read at all. Reading it needs `read:audit_log`, a different scope f
 permission the rest of the tool runs on, so with nothing able to contradict it a live seat proves
 nothing and defaulting to `active` would be a claim that nobody has left.
 
+It stays `unknown` even when the seat is visibly revoked and the date below says exactly when: a
+seat ending is no evidence about whether the *account* survived it. That pairing —
+`seat_status: revoked` beside `account_status: unknown` — is the common case, not an anomaly.
+
 A licence that is `seat_status: active` while the account is `account_status: deprovisioned` is the
 clearest thing this report can tell you: you are still paying for a seat belonging to somebody who
 has gone. It gets its own total and its own warning.
 
-**`user_revoked_date`** says *when* they went — the day of the `external_identity.deprovision`
-event, as a plain date:
+**`user_revoked_date`** says *when* access ended, as a plain date. Two sources answer that, and the
+stronger one wins:
+
+| Precedence | Source | Means |
+| --- | --- | --- |
+| 1 | `external_identity.deprovision` | The **account** went, which took the licence with it |
+| 2 | `copilot.cfb_seat_assignment_unassigned`, `copilot.cfb_seat_cancelled`, `copilot.cfb_seat_cancelled_by_staff` | The **seat** went, while the account stayed |
 
 ```csv
 …,seat_status,user_status,account_status,user_revoked_date,licensed,…
 ana,…,active,active,active,,True,…              ← still here, nothing to date
 bo,…,active,inactive,deprovisioned,2026-05-30,True,…
+cy,…,revoked,inactive,unknown,2026-06-04,True,…  ← seat taken away, account untouched
 ```
 
-It is only ever filled for `account_status: deprovisioned`, and it is blank rather than guessed
-when no event says otherwise — a deprovision that happened before `AUDIT_LOOKBACK_DAYS`, or an
-audit log that could not be read at all. Somebody deprovisioned and later re-provisioned reads
-`active` with no date: they are not in a removed state. This is not the same question as the
-licence-end column below, which is about a *seat* stopping rather than an *account* being removed.
+Most people never generate an `external_identity` event at all — their seat is simply taken away and
+their account stays — which is why the second source exists. Without it those users read
+`seat_status: revoked` with `account_status: unknown` and a blank date: a licence visibly gone with
+nothing to say when.
+
+The seat date only fills in where `seat_status` is `revoked`, and that gate is what keeps it honest.
+A seat that was cancelled and later re-granted is back on the live roster, so it reads `active` and
+the stale date is dropped — no seat-grant events need reading to contradict it.
+
+`account_status` is **not** talked up by a seat date. A seat ending says nothing about whether the
+account still exists, so `cy` above correctly stays `unknown`. The JSON carries
+`user_revoked_date_source` (`account_deprovision`, or the audit action that supplied the date) so one
+column holding two different facts stays auditable; the CSV keeps the single date column.
+
+Both sources are bounded by `AUDIT_LOOKBACK_DAYS` against a 180-day retention ceiling, and neither is
+guessed: an ending older than the lookback, or an audit log that could not be read, leaves the field
+blank beside a status that already knows the licence has gone. This is still not the same question as
+the licence-end column below, which is about a cancellation the seats API says is *scheduled*.
 
 The seats API reports a pending cancellation as the end of the **current billing cycle** — for
 monthly billing, the last day of the month you run the report in. Against a past window that date
@@ -297,9 +320,9 @@ The seats API is a point-in-time view, so these snapshots are what let you recon
 for a month you did not have the tool running. If you need to backfill further, the enterprise
 audit log carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled` — walk them backwards
-from today's roster. The tool reads `copilot.cfb_seat_added` already, but only to attribute a
-licence to an enterprise team, not to reconstruct seat history. Enterprise audit retention is
-**180 days**, so start snapshotting now.
+from today's roster. The tool reads `copilot.cfb_seat_added` to attribute a licence to an enterprise
+team, and the three removal actions to date a licence that has ended, but it does not reconstruct
+seat history from them. Enterprise audit retention is **180 days**, so start snapshotting now.
 
 The roster costs one extra export plus a few paginated reads. Turn it off with
 `INCLUDE_ROSTER=false`, the **Include licence holders with no usage** checkbox, or `--no-roster`.
