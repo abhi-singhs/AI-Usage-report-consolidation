@@ -31,7 +31,11 @@ from typing import Any, Callable, Mapping, Sequence
 from . import enterprise_teams as eteams
 from . import identity as ident
 from .aggregate import LICENSE_SOURCE_ORG, LICENSE_SOURCE_TEAM, norm, to_date, to_number
-from .audit_log import fetch_audit_events, fetch_seat_assignment_events
+from .audit_log import (
+    fetch_audit_events,
+    fetch_seat_assignment_events,
+    fetch_seat_revocation_events,
+)
 from .config import IDENTITY_DIR, LICENSE_REPORT_TYPE, Settings, today_utc
 from .github_client import GitHubClient, GitHubError
 from .logging_setup import get_logger
@@ -104,6 +108,13 @@ class SeatRecord:
     pending_cancellation_date: str | None = None
     last_activity_at: str | None = None
     last_activity_editor: str | None = None
+    # The day a Copilot seat-removal audit event fired for this person, ``YYYY-MM-DD``, and the
+    # action that supplied it. This is the only evidence that dates a licence ending for somebody
+    # whose account was never deprovisioned, which is most people who simply had a seat taken
+    # away. Deliberately not folded into ``pending_cancellation_date``: that is what the live
+    # seats API says is scheduled, this is what the audit log says already happened.
+    seat_revoked_at: str | None = None
+    seat_revoked_origin: str = ""
     licensed_days: int = 0
     # The exact days a licence line item was seen for this person. Kept as a set, not a
     # count, because one person routinely arrives as two records - the licence export
@@ -133,6 +144,8 @@ class SeatRecord:
             "pending_cancellation_date": self.pending_cancellation_date,
             "last_activity_at": self.last_activity_at,
             "last_activity_editor": self.last_activity_editor,
+            "seat_revoked_at": self.seat_revoked_at,
+            "seat_revoked_origin": self.seat_revoked_origin,
             "licensed_days": self.licensed_days,
             "licensed_day_set": sorted(self.licensed_day_set),
             "license_cost": round(self.license_cost, 6),
@@ -160,6 +173,14 @@ class SeatRecord:
         ):
             self.last_activity_at = other.last_activity_at
             self.last_activity_editor = other.last_activity_editor
+        # The later removal is the one that describes how the seat stands now, and its origin
+        # travels with it - a date from one action beside the name of another would be a lie
+        # about which event was read.
+        if other.seat_revoked_at and (
+            not self.seat_revoked_at or other.seat_revoked_at > self.seat_revoked_at
+        ):
+            self.seat_revoked_at = other.seat_revoked_at
+            self.seat_revoked_origin = other.seat_revoked_origin
         self.licensed_day_set |= other.licensed_day_set
         # Disjoint licensed periods add up. max() is only the right answer for records
         # that never carried a day set, where the number is a seat-window estimate of
@@ -271,6 +292,8 @@ class Roster:
                 pending_cancellation_date=value.get("pending_cancellation_date"),
                 last_activity_at=value.get("last_activity_at"),
                 last_activity_editor=value.get("last_activity_editor"),
+                seat_revoked_at=value.get("seat_revoked_at"),
+                seat_revoked_origin=str(value.get("seat_revoked_origin") or ""),
                 licensed_days=int(value.get("licensed_days") or 0),
                 licensed_day_set=set(value.get("licensed_day_set") or []),
                 license_cost=float(value.get("license_cost") or 0.0),
@@ -598,6 +621,23 @@ def _audit_team_for(
     return ""
 
 
+def _seat_revocation_for(
+    revocations: Mapping[str, tuple[str, str]], record: SeatRecord, handles: Sequence[str]
+) -> tuple[str, str] | None:
+    """The seat-removal event for this person, by numeric ID then by handle."""
+    if not revocations:
+        return None
+    if record.user_id is not None:
+        found = revocations.get(f"id:{record.user_id}")
+        if found:
+            return found
+    for handle in handles:
+        found = revocations.get(f"login:{handle.lower()}")
+        if found:
+            return found
+    return None
+
+
 def _settle_license_source(
     roster: Roster,
     teams: eteams.EnterpriseTeams | None,
@@ -733,6 +773,130 @@ async def _resolve_license_sources(
         step="license_source",
         seat_events=len(pull.events),
         **counts,
+    )
+
+
+async def _resolve_seat_revocations(
+    client: GitHubClient,
+    roster: Roster,
+    settings: Settings,
+    *,
+    emit: EventFn | None = None,
+) -> None:
+    """Date each licence that has ended, from the Copilot seat-removal audit events.
+
+    This is the only source that can date a removal for somebody whose account was never
+    deprovisioned - the ``external_identity`` events never fire for them, so without this the
+    report can say a licence is gone but never when it went.
+
+    Three paginated reads, so they are skipped unless a removal could actually matter. A seat
+    can only read as revoked two ways: the live seat roster was read and somebody is missing
+    from it, or their cancellation date has already passed. With neither on the table there is
+    nothing for a date to attach to and the audit log is left alone.
+    """
+
+    def notify(kind: str, **payload: Any) -> None:
+        if emit:
+            emit(kind, payload)
+
+    if not settings.audit_log:
+        return
+    revocable = "copilot_seats" in roster.sources or any(
+        record.pending_cancellation_date for record in roster.seats.values()
+    )
+    if not revocable:
+        log.debug(
+            "seat revocations skipped",
+            step="seat_revocation",
+            reason="no seat could read as revoked",
+        )
+        return
+
+    notify("phase", phase="roster", message="Reading seat removals from the audit log")
+    try:
+        pull = await fetch_seat_revocation_events(
+            client, roster.enterprise, lookback_days=settings.audit_lookback_days
+        )
+    except GitHubError as exc:
+        roster.warnings.append(
+            f"Copilot seat removal events could not be read, so a licence that has ended "
+            f"shows no date unless the account itself was deprovisioned ({exc})."
+        )
+        notify("roster_source", source="seat_revocations", ok=False, error=str(exc))
+        log.warning(
+            "seat revocation events unavailable",
+            step="roster_source",
+            source="seat_revocations",
+            error=str(exc),
+        )
+        return
+
+    if pull.all_failed:
+        roster.warnings.append(
+            "Copilot seat removal events could not be read, so a licence that has ended "
+            "shows no date unless the account itself was deprovisioned "
+            f"({pull.error_summary()})."
+        )
+        notify("roster_source", source="seat_revocations", ok=False, error=pull.error_summary())
+        log.warning(
+            "seat revocation events unreadable",
+            step="roster_source",
+            source="seat_revocations",
+            error=pull.error_summary(),
+        )
+        return
+
+    # Oldest first, so for one person the most recent removal is the one left standing: a
+    # cancellation that followed an unassignment supersedes it, which is the day access
+    # actually stopped rather than the day it was scheduled to.
+    revocations: dict[str, tuple[str, str]] = {}
+    for event in pull.events:
+        day = ident.audit_event_date(event)
+        if not day:
+            continue
+        action = str(event.get("action") or "").strip()
+        user_id = event.get("user_id")
+        if user_id not in (None, ""):
+            revocations[f"id:{user_id}"] = (day, action)
+        login = str(event.get("user") or "").strip()
+        if login:
+            revocations[f"login:{login.lower()}"] = (day, action)
+
+    if pull.failures:
+        roster.warnings.append(
+            "Part of the Copilot seat removal history could not be read, so some ended "
+            f"licences may show no date ({pull.error_summary()})."
+        )
+
+    # Events only date a licence the roster already knows about. A removal for somebody with
+    # no record is dropped rather than made into one: inventing a seat here would add a
+    # licence holder to a report about a window that seat may never have covered.
+    dated = 0
+    for record in roster.seats.values():
+        found = _seat_revocation_for(revocations, record, _record_handles(roster, record))
+        if found is None:
+            continue
+        day, action = found
+        if not record.seat_revoked_at or day > record.seat_revoked_at:
+            record.seat_revoked_at = day
+            record.seat_revoked_origin = action
+            dated += 1
+
+    roster.sources.append("seat_revocations")
+    notify(
+        "roster_source",
+        source="seat_revocations",
+        ok=True,
+        events=len(pull.events),
+        revoked=dated,
+    )
+    log.info(
+        "seat revocations applied",
+        step="roster_source",
+        source="seat_revocations",
+        events=len(pull.events),
+        users=len(revocations),
+        dated=dated,
     )
 
 
@@ -1082,6 +1246,10 @@ async def build_roster(
 
     # Where each licence came from, now that every record is whole and re-keyed.
     await _resolve_license_sources(client, roster, settings, teams, emit=emit)
+
+    # When each licence that has ended did so, for the same reason: handles have settled, so a
+    # removal event for a since-renamed login still finds its person.
+    await _resolve_seat_revocations(client, roster, settings, emit=emit)
 
     if settings.ledger_enabled:
         roster.ledger.save(enterprise)

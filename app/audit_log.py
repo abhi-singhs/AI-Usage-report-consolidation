@@ -29,6 +29,11 @@ The same endpoint answers a second, unrelated question: ``copilot.cfb_seat_added
 how a seat was granted, which is the last resort for attributing a licence to an enterprise
 team. :func:`fetch_seat_assignment_events` reads those; the payload itself is interpreted by
 :mod:`app.enterprise_teams`, which owns what an enterprise team looks like.
+
+And a third: *when* a seat ended. The Copilot cancellation events carry the day in the same
+``@timestamp``, which is the only evidence there is for somebody whose licence was removed
+without their account ever being deprovisioned - the account events never fire for them, so
+nothing else can date the removal. :func:`fetch_seat_revocation_events` reads those.
 """
 
 from __future__ import annotations
@@ -61,6 +66,18 @@ AUDIT_ACTIONS: tuple[str, ...] = (
 # team when the grant came through one. Kept apart from AUDIT_ACTIONS so the identity pass
 # is unaffected by whether seat provenance is wanted.
 SEAT_ASSIGNMENT_ACTIONS: tuple[str, ...] = ("copilot.cfb_seat_added",)
+
+# When a seat ended. ``cfb_seat_assignment_unassigned`` fires when the assignment is removed and
+# access is scheduled to stop at the end of the billing cycle; the two ``cancelled`` actions fire
+# when it has actually stopped. All three are pulled because an enterprise routinely shows only
+# the first: the seat is unassigned, the cycle has yet to close, and no cancellation exists to
+# find. Kept apart from SEAT_ASSIGNMENT_ACTIONS because dating a removal and attributing a grant
+# are asked for independently.
+SEAT_REVOCATION_ACTIONS: tuple[str, ...] = (
+    "copilot.cfb_seat_assignment_unassigned",
+    "copilot.cfb_seat_cancelled",
+    "copilot.cfb_seat_cancelled_by_staff",
+)
 
 # The enterprise audit log retains 180 days. Asking for more is harmless but pointless.
 MAX_LOOKBACK_DAYS = 180
@@ -227,14 +244,33 @@ async def fetch_seat_assignment_events(
     )
 
 
+async def fetch_seat_revocation_events(
+    client: GitHubClient,
+    enterprise: str,
+    *,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+) -> AuditPull:
+    """Gather Copilot seat-removal events, oldest first.
+
+    Chronological order is what makes the last event for a person the one that describes how
+    their seat currently stands, so a cancellation that followed an unassignment supersedes it
+    - the day access actually stopped, rather than the day it was scheduled to.
+    """
+    return await fetch_audit_events(
+        client, enterprise, actions=SEAT_REVOCATION_ACTIONS, lookback_days=lookback_days
+    )
+
+
 __all__ = [
     "AUDIT_ACTIONS",
     "AuditPull",
     "DEFAULT_LOOKBACK_DAYS",
     "MAX_LOOKBACK_DAYS",
     "SEAT_ASSIGNMENT_ACTIONS",
+    "SEAT_REVOCATION_ACTIONS",
     "fetch_audit_action",
     "fetch_audit_events",
     "fetch_seat_assignment_events",
+    "fetch_seat_revocation_events",
     "since_date",
 ]

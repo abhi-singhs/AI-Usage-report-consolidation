@@ -506,6 +506,15 @@ ACCOUNT_STATUSES = (
     ACCOUNT_STATUS_UNKNOWN,
 )
 
+# What supplied `user_revoked_date`. One column carries two different facts - the day the
+# account went, and the day the seat did - so this names which, in the JSON only: the CSV keeps
+# one date column, because a reader wanting the distinction wants the audit trail behind it too.
+# A seat date is labelled with the audit action itself rather than this generic stand-in
+# whenever the event named one.
+REVOKED_DATE_ACCOUNT = "account_deprovision"
+REVOKED_DATE_SEAT = "seat_revocation"
+REVOKED_DATE_NONE = ""
+
 # Where a licence came from: the organisation that was billed for the seat, or the
 # enterprise team it was granted through. Empty when no source could say.
 LICENSE_SOURCE_ORG = "organization"
@@ -621,6 +630,41 @@ def _seat_licensed_day_set(seat: Any, start: date | None, end: date | None) -> s
     return days
 
 
+def _revoked_date(
+    account_status: str,
+    deprovisioned_at: Any,
+    seat_status: str,
+    seat_revoked_at: Any,
+    seat_revoked_origin: Any,
+) -> tuple[str, str]:
+    """When this person's access ended, and which piece of evidence said so.
+
+    Two sources answer the same practical question - "when did this stop?" - from opposite
+    ends. The account deprovision is the stronger one and always wins: it says the *person*
+    went, which takes the licence with it. It is also rare. Most people simply have a seat
+    taken away, generate no ``external_identity`` event at all, and so used to show a licence
+    that was visibly gone with nothing to date it.
+
+    The seat evidence fills exactly that gap, and only where the licence has actually ended:
+    gating on ``revoked`` is what keeps the date honest, because a seat that was cancelled and
+    later re-granted is back on the live roster and reads ``active``, so a stale removal date
+    is dropped without needing to read the grant events to contradict it.
+
+    The date is never invented. Both sources are bounded by ``AUDIT_LOOKBACK_DAYS``, so an
+    ending older than the lookback still leaves the field blank beside a status that knows
+    perfectly well the licence has gone.
+    """
+    # The account date is only read where the status agrees, so the two stay in lockstep: a
+    # person the audit log deprovisioned and something later re-provisioned reads `active`,
+    # and a stale date beside that would be read as a revocation that never stuck. An
+    # unparseable one falls through rather than blocking the seat evidence behind it.
+    if account_status == ACCOUNT_STATUS_DEPROVISIONED and deprovisioned_at:
+        return str(deprovisioned_at), REVOKED_DATE_ACCOUNT
+    if seat_status == SEAT_STATUS_REVOKED and seat_revoked_at:
+        return str(seat_revoked_at), str(seat_revoked_origin or "") or REVOKED_DATE_SEAT
+    return "", REVOKED_DATE_NONE
+
+
 def user_report(
     rows: Sequence[Row],
     schema: Schema,
@@ -710,6 +754,8 @@ def user_report(
                 "pending_cancellation_date": None,
                 "last_activity_at": None,
                 "last_activity_editor": None,
+                "seat_revoked_at": None,
+                "seat_revoked_origin": "",
                 "licensed_days": 0,
                 "license_cost": 0.0,
                 "sources": [],
@@ -794,11 +840,13 @@ def user_report(
             seated="copilot_seats" in seat_sources,
             audit_log_read=audit_log_read,
         )
-        # The date qualifies the account status, so it never contradicts it: a person the
-        # audit log deprovisioned and something later re-provisioned reads `active` here,
-        # and a stale date beside that would be read as a revocation that never stuck.
-        if base["account_status"] != ACCOUNT_STATUS_DEPROVISIONED:
-            base["user_revoked_date"] = ""
+        base["user_revoked_date"], base["user_revoked_date_source"] = _revoked_date(
+            base["account_status"],
+            base.get("user_revoked_date"),
+            base["seat_status"],
+            base.get("seat_revoked_at"),
+            base.get("seat_revoked_origin"),
+        )
         base["assigned_by"] = assigned_by(
             base.get("license_source"), base.get("license_source_type")
         )
