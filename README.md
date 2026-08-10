@@ -237,7 +237,7 @@ stronger one wins:
 | Precedence | Source | Means |
 | --- | --- | --- |
 | 1 | `external_identity.deprovision` | The **account** went, which took the licence with it |
-| 2 | `copilot.cfb_seat_assignment_unassigned`, `copilot.cfb_seat_cancelled`, `copilot.cfb_seat_cancelled_by_staff` | The **seat** went, while the account stayed |
+| 2 | `copilot.cfb_seat_assignment_unassigned` | The **seat** went, while the account stayed |
 
 ```csv
 …,seat_status,user_status,account_status,user_revoked_date,licensed,…
@@ -250,6 +250,13 @@ Most people never generate an `external_identity` event at all — their seat is
 their account stays — which is why the second source exists. Without it those users read
 `seat_status: revoked` with `account_status: unknown` and a blank date: a licence visibly gone with
 nothing to say when.
+
+The seat date is the day the **assignment was removed**, from the unassignment event's `created_at`.
+The `copilot.cfb_seat_cancelled` events are deliberately not read: they fire when the billing cycle
+closes, so everybody unassigned during one cycle shares that single day, and reading them made the
+column mean "end of cycle" for whoever happened to generate one and "day unassigned" for everyone
+else. The cost of the one honest source is that a seat cancelled with no unassignment event shows no
+date at all.
 
 The seat date only fills in where `seat_status` is `revoked`, and that gate is what keeps it honest.
 A seat that was cancelled and later re-granted is back on the live roster, so it reads `active` and
@@ -321,8 +328,9 @@ for a month you did not have the tool running. If you need to backfill further, 
 audit log carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled` — walk them backwards
 from today's roster. The tool reads `copilot.cfb_seat_added` to attribute a licence to an enterprise
-team, and the three removal actions to date a licence that has ended, but it does not reconstruct
-seat history from them. Enterprise audit retention is **180 days**, so start snapshotting now.
+team, and `copilot.cfb_seat_assignment_unassigned` to date a licence that has ended, but it does not
+reconstruct seat history from them. Enterprise audit retention is **180 days**, so start snapshotting
+now.
 
 The roster costs one extra export plus a few paginated reads. Turn it off with
 `INCLUDE_ROSTER=false`, the **Include licence holders with no usage** checkbox, or `--no-roster`.

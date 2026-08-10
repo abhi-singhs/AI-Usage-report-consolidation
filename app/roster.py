@@ -783,16 +783,16 @@ async def _resolve_seat_revocations(
     *,
     emit: EventFn | None = None,
 ) -> None:
-    """Date each licence that has ended, from the Copilot seat-removal audit events.
+    """Date each licence that has ended, from the Copilot seat-unassignment audit events.
 
     This is the only source that can date a removal for somebody whose account was never
     deprovisioned - the ``external_identity`` events never fire for them, so without this the
     report can say a licence is gone but never when it went.
 
-    Three paginated reads, so they are skipped unless a removal could actually matter. A seat
-    can only read as revoked two ways: the live seat roster was read and somebody is missing
-    from it, or their cancellation date has already passed. With neither on the table there is
-    nothing for a date to attach to and the audit log is left alone.
+    A paginated read, so it is skipped unless a removal could actually matter. A seat can only
+    read as revoked two ways: the live seat roster was read and somebody is missing from it, or
+    their cancellation date has already passed. With neither on the table there is nothing for a
+    date to attach to and the audit log is left alone.
     """
 
     def notify(kind: str, **payload: Any) -> None:
@@ -846,21 +846,28 @@ async def _resolve_seat_revocations(
         )
         return
 
-    # Oldest first, so for one person the most recent removal is the one left standing: a
-    # cancellation that followed an unassignment supersedes it, which is the day access
-    # actually stopped rather than the day it was scheduled to.
+    # Keyed by every handle an event can name, keeping the later day per person: a seat
+    # unassigned, granted again and unassigned a second time is described by its most recent
+    # removal. Compared on the day itself rather than taken from the tail of a chronological
+    # list, because that list is ordered by `@timestamp` while the day comes from `created_at`,
+    # and correctness should not rest on the two agreeing.
     revocations: dict[str, tuple[str, str]] = {}
     for event in pull.events:
-        day = ident.audit_event_date(event)
+        day = ident.audit_event_date(event, ident.SEAT_REMOVAL_DATE_FIELDS)
         if not day:
             continue
         action = str(event.get("action") or "").strip()
+        keys: list[str] = []
         user_id = event.get("user_id")
         if user_id not in (None, ""):
-            revocations[f"id:{user_id}"] = (day, action)
+            keys.append(f"id:{user_id}")
         login = str(event.get("user") or "").strip()
         if login:
-            revocations[f"login:{login.lower()}"] = (day, action)
+            keys.append(f"login:{login.lower()}")
+        for key in keys:
+            seen = revocations.get(key)
+            if seen is None or day > seen[0]:
+                revocations[key] = (day, action)
 
     if pull.failures:
         roster.warnings.append(

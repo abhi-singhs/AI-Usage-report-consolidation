@@ -594,7 +594,7 @@ practical question — "when did this stop?" — from opposite ends:
 | Precedence | Evidence | What ended |
 | --- | --- | --- |
 | 1 | `external_identity.deprovision` → `identity.deprovisioned_at` | the **account**, which took the licence with it |
-| 2 | `copilot.cfb_seat_assignment_unassigned` / `cfb_seat_cancelled` / `cfb_seat_cancelled_by_staff` → `SeatRecord.seat_revoked_at` | the **seat**, while the account stayed |
+| 2 | `copilot.cfb_seat_assignment_unassigned` → `SeatRecord.seat_revoked_at` | the **seat**, while the account stayed |
 
 The account deprovision wins whenever it has a usable date. It already carries the moment it happened
 in `@timestamp` (epoch milliseconds; `created_at` is accepted too), and `identity.from_audit_event`
@@ -605,10 +605,20 @@ came back is not in a removed state.
 
 It is also **rare**. Most people never generate an `external_identity` event at all: their seat is
 taken away and the account stays, so the report could see the licence was gone and never say when.
-`roster._resolve_seat_revocations` closes that gap by replaying the three Copilot removal actions
-oldest-first onto `SeatRecord.seat_revoked_at`, which means a `cfb_seat_cancelled` supersedes the
-`cfb_seat_assignment_unassigned` that preceded it — the day access actually stopped, rather than the
-day it was scheduled to. `aggregate._revoked_date` settles the precedence.
+`roster._resolve_seat_revocations` closes that gap from the one Copilot removal action that dates the
+removal itself, `cfb_seat_assignment_unassigned`, onto `SeatRecord.seat_revoked_at`.
+
+The `cfb_seat_cancelled` and `cfb_seat_cancelled_by_staff` actions are **not** read. They fire when
+the billing cycle closes rather than when the seat was taken away, so they date the cycle: everybody
+unassigned within one cycle shares a single day. Reading all three and letting the latest win made
+one column mean "the day the cycle closed" for whoever happened to generate a cancellation and "the
+day the assignment was removed" for everyone else. One action is what makes it mean one thing.
+
+The date comes from the event's `created_at`, tried ahead of `@timestamp`
+(`identity.SEAT_REMOVAL_DATE_FIELDS`). Both normally carry the same instant, so the order only
+decides the disagreeing case, and it decides it in favour of the field an administrator sees on the
+event. `AuditPull.events` is sorted on `@timestamp`, so where one person has several unassignments
+the later day is settled by comparing days rather than by taking the tail of that list.
 
 Three deliberate constraints keep the fallback from over-claiming:
 
@@ -619,16 +629,17 @@ Three deliberate constraints keep the fallback from over-claiming:
 * **`account_status` is untouched.** A seat ending is no evidence about whether the account exists, so
   a filled date sitting beside `unknown` is correct, not a contradiction.
 * **Nothing is inferred.** Both sources are bounded by `AUDIT_LOOKBACK_DAYS`, so an ending older than
-  the lookback leaves the field blank beside a status that already knows the licence has gone. It is
-  still not derived from `pending_cancellation_date`, which is what the seats API says is *scheduled*
-  rather than what the audit log says *happened*.
+  the lookback leaves the field blank beside a status that already knows the licence has gone. A seat
+  cancelled with no unassignment event is blank for the same reason. It is still not derived from
+  `pending_cancellation_date`, which is what the seats API says is *scheduled* rather than what the
+  audit log says *happened*.
 
 `user_revoked_date_source` names which evidence won (`account_deprovision`, or the audit action
 itself). It is JSON-only: the CSV keeps one date column, because a reader who wants the distinction
 wants the audit trail behind it too.
 
-The removal actions cost three paginated reads, so they are skipped unless a seat could actually read
-as revoked — the live seat roster was read, or some record carries a pending cancellation. Failure
+The removal action costs a paginated read, so it is skipped unless a seat could actually read as
+revoked — the live seat roster was read, or some record carries a pending cancellation. Failure
 degrades to a warning like every other roster source. `identity.py` is deliberately not involved: a
 seat ending is not an identity fact, and keeping seat lifecycle out of the persisted, HR-adjacent
 ledger is what preserves the `active` / `deprovisioned_at` lockstep above.
@@ -818,10 +829,11 @@ months but only 31 days at a time. For months where neither is available, the en
 carries `copilot.cfb_seat_added`, `copilot.cfb_seat_assignment_created`,
 `copilot.cfb_seat_assignment_unassigned` and `copilot.cfb_seat_cancelled`, which can be walked
 backwards from today's roster. `cfb_seat_added` is pulled to attribute a licence to an enterprise
-team, and the removal actions to date a licence that has ended, but seat *history* is deliberately not
-reconstructed from them: a date and an attribution are point facts, whereas replaying a seat's whole
-life would silently compete with the licence export that entitlement is actually measured from. Audit
-retention is 180 days either way, which is the argument for letting the seat snapshots accumulate now.
+team, and `cfb_seat_assignment_unassigned` to date a licence that has ended, but seat *history* is
+deliberately not reconstructed from them: a date and an attribution are point facts, whereas replaying
+a seat's whole life would silently compete with the licence export that entitlement is actually
+measured from. Audit retention is 180 days either way, which is the argument for letting the seat
+snapshots accumulate now.
 
 **Identity resolution has a 180-day horizon.** A login rewritten more than 180 days ago has no
 surviving audit event, so a very old usage report can still contain an unresolvable handle. The

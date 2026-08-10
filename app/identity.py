@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from .config import IDENTITY_DIR
 
@@ -36,6 +36,17 @@ _PLACEHOLDER = {"ghost", "unknown", "deleted user", "n/a", "-", ""}
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# Which timestamp field dates an audit event, in the order they are tried. Both normally carry
+# the same instant, so the order only decides what happens when one is missing or the two
+# disagree.
+#
+# The default suits the identity replay, where any timestamp will do. Seat removals read
+# ``created_at`` first instead, so the reported day is fixed to the field an administrator sees
+# on the event rather than to whichever one this payload happened to include.
+AUDIT_DATE_FIELDS: tuple[str, ...] = ("@timestamp", "created_at")
+SEAT_REMOVAL_DATE_FIELDS: tuple[str, ...] = ("created_at", "@timestamp")
 
 
 def to_iso_date(value: Any) -> str | None:
@@ -77,9 +88,11 @@ def to_iso_date(value: Any) -> str | None:
         return None
 
 
-def audit_event_date(event: Mapping[str, Any]) -> str | None:
+def audit_event_date(
+    event: Mapping[str, Any], fields: Sequence[str] = AUDIT_DATE_FIELDS
+) -> str | None:
     """The day an audit event happened, from whichever timestamp field it carries."""
-    for name in ("@timestamp", "created_at"):
+    for name in fields:
         parsed = to_iso_date(event.get(name))
         if parsed is not None:
             return parsed
@@ -718,8 +731,10 @@ def from_usage_login(login: Any) -> Identity | None:
 
 
 __all__ = [
+    "AUDIT_DATE_FIELDS",
     "Identity",
     "Ledger",
+    "SEAT_REMOVAL_DATE_FIELDS",
     "audit_event_date",
     "is_opaque_login",
     "from_seat",
