@@ -371,7 +371,7 @@ async def test_the_audit_log_is_queried_per_action_with_a_created_bound():
     assert all("created%3A%3E%3D" in url or "created:>=" in url for url in phrases)
     # One query per action, never a combined phrase, so a category the token cannot read
     # fails on its own rather than taking the readable ones down with it. Matched up to the
-    # `created:` bound, because `cfb_seat_cancelled` is a prefix of `cfb_seat_cancelled_by_staff`.
+    # `created:` bound, so an action name that prefixes another cannot satisfy it by accident.
     for action in (*audit_log.AUDIT_ACTIONS, *audit_log.SEAT_REVOCATION_ACTIONS):
         queried = [
             url for url in phrases if f"{action}+created" in url or f"{action} created" in url
@@ -1679,8 +1679,8 @@ async def test_the_revoked_date_is_reported_for_deprovisioned_users_only():
 # ------------------------------------------------- when a licence ended without the account
 #
 # Most people never generate an external_identity event: their seat is simply taken
-# away and the account stays. The Copilot seat-removal events are the only thing that
-# can date that, so they are the fallback behind the account deprovision.
+# away and the account stays. The Copilot seat-unassignment event is the only thing that
+# can date that, so it is the fallback behind the account deprovision.
 
 
 def revocation_event(
@@ -1689,11 +1689,16 @@ def revocation_event(
     user_id: int | None = None,
     action: str = "copilot.cfb_seat_assignment_unassigned",
     ts: int = 1_780_000_000_000,
+    created_at: int | None = None,
 ):
-    """A Copilot seat-removal audit entry, shaped like the real payload."""
+    """A Copilot seat-removal audit entry, shaped like the real payload.
+
+    The two timestamp fields carry the same instant in life; ``created_at`` is separable here
+    so the field the removal date is actually read from can be pinned down.
+    """
     return {
         "@timestamp": ts,
-        "created_at": ts,
+        "created_at": ts if created_at is None else created_at,
         "action": action,
         "actor": "acme_admin",
         "operation_type": "modify",
@@ -1777,8 +1782,13 @@ async def test_a_live_seat_drops_a_stale_removal_date():
 
 
 @pytest.mark.asyncio
-async def test_the_latest_seat_removal_wins():
-    """An unassignment schedules the end; the cancellation that follows is when it happened."""
+async def test_a_cancellation_does_not_move_the_unassignment_date():
+    """The reported bug: a cycle-boundary cancellation overwriting the day of the removal.
+
+    `cfb_seat_cancelled` fires when the billing cycle closes, so everybody unassigned during one
+    cycle shares its day. Letting it win made the column say "end of cycle" for whoever happened
+    to generate the event and "day unassigned" for everyone else.
+    """
     api = FakeGitHub(
         rows_for=usage_rows,
         license_rows_for=licence_rows,
@@ -1787,7 +1797,85 @@ async def test_the_latest_seat_removal_wins():
             revocation_event(login="bo", ts=1_780_100_000_000),  # 2026-05-30, unassigned
             revocation_event(
                 login="bo", action="copilot.cfb_seat_cancelled", ts=1_780_600_000_000
-            ),  # 2026-06-04, access actually gone
+            ),  # 2026-06-04, the cycle closing
+        ],
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = {u["login"]: u for u in report["users"]}["bo"]
+
+    assert bo["user_revoked_date"] == "2026-05-30"
+    assert bo["user_revoked_date_source"] == "copilot.cfb_seat_assignment_unassigned"
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_with_no_unassignment_dates_nothing():
+    """The cost of one honest source, stated so nobody restores the fallback by accident.
+
+    A blank date beside a status that knows the licence has gone is this tool's usual posture:
+    an absent date is reportable, a date meaning something different per user is not.
+    """
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_events=[
+            revocation_event(
+                login="bo", action="copilot.cfb_seat_cancelled", ts=1_780_100_000_000
+            )
+        ],
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = {u["login"]: u for u in report["users"]}["bo"]
+
+    assert bo["seat_status"] == "revoked"
+    assert bo["user_revoked_date"] == ""
+    assert bo["user_revoked_date_source"] == ""
+
+    # The action was never queried, so the cancellation above never reached the roster at all.
+    queried = [url for _method, url in api.calls if "audit-log" in url]
+    assert not any("cfb_seat_cancelled" in url for url in queried)
+
+
+@pytest.mark.asyncio
+async def test_the_removal_date_is_read_from_created_at():
+    """The field an administrator sees on the event is the one the column reports."""
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_events=[
+            revocation_event(
+                login="bo",
+                ts=1_780_600_000_000,  # @timestamp: 2026-06-04
+                created_at=1_780_100_000_000,  # created_at: 2026-05-30
+            )
+        ],
+    )
+    result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
+    report = agg.user_report(result.rows, result.schema, result.roster)
+    bo = {u["login"]: u for u in report["users"]}["bo"]
+
+    assert bo["user_revoked_date"] == "2026-05-30"
+
+
+@pytest.mark.asyncio
+async def test_the_latest_unassignment_wins():
+    """Unassigned, granted again, unassigned again: the seat ended on the second one.
+
+    The later day is taken by comparison rather than from the tail of the list, because the
+    events are ordered by `@timestamp` while the day comes from `created_at`.
+    """
+    api = FakeGitHub(
+        rows_for=usage_rows,
+        license_rows_for=licence_rows,
+        seats=[seat("ana", 1)],
+        audit_events=[
+            # Ordered so the newer removal is read first, which the sort by `@timestamp`
+            # cannot correct: only the `created_at` days disagree.
+            revocation_event(login="bo", ts=1_780_000_000_000, created_at=1_780_600_000_000),
+            revocation_event(login="bo", ts=1_780_100_000_000, created_at=1_780_100_000_000),
         ],
     )
     result = await collect(BASE, "acme", *WINDOW, mode="range", transport=api.transport())
@@ -1795,7 +1883,6 @@ async def test_the_latest_seat_removal_wins():
     bo = {u["login"]: u for u in report["users"]}["bo"]
 
     assert bo["user_revoked_date"] == "2026-06-04"
-    assert bo["user_revoked_date_source"] == "copilot.cfb_seat_cancelled"
 
 
 @pytest.mark.asyncio
@@ -1852,7 +1939,7 @@ def test_a_deprovision_with_no_usable_date_falls_through_to_the_seat():
 
 @pytest.mark.asyncio
 async def test_seat_removals_are_not_read_when_nothing_could_be_revoked():
-    """Three paginated reads are not worth issuing when no seat can read as revoked."""
+    """A paginated read is not worth issuing when no seat can read as revoked."""
     api = FakeGitHub(rows_for=usage_rows, license_rows_for=licence_rows, seats=[seat("ana", 1)])
     # Without the live seat roster, absence from it cannot revoke anything, and no licence
     # row carries a cancellation date either.

@@ -30,10 +30,10 @@ how a seat was granted, which is the last resort for attributing a licence to an
 team. :func:`fetch_seat_assignment_events` reads those; the payload itself is interpreted by
 :mod:`app.enterprise_teams`, which owns what an enterprise team looks like.
 
-And a third: *when* a seat ended. The Copilot cancellation events carry the day in the same
-``@timestamp``, which is the only evidence there is for somebody whose licence was removed
+And a third: *when* a seat ended. ``copilot.cfb_seat_assignment_unassigned`` carries the day in
+``created_at``, and it is the only evidence there is for somebody whose licence was removed
 without their account ever being deprovisioned - the account events never fire for them, so
-nothing else can date the removal. :func:`fetch_seat_revocation_events` reads those.
+nothing else can date the removal. :func:`fetch_seat_revocation_events` reads it.
 """
 
 from __future__ import annotations
@@ -67,17 +67,21 @@ AUDIT_ACTIONS: tuple[str, ...] = (
 # is unaffected by whether seat provenance is wanted.
 SEAT_ASSIGNMENT_ACTIONS: tuple[str, ...] = ("copilot.cfb_seat_added",)
 
-# When a seat ended. ``cfb_seat_assignment_unassigned`` fires when the assignment is removed and
-# access is scheduled to stop at the end of the billing cycle; the two ``cancelled`` actions fire
-# when it has actually stopped. All three are pulled because an enterprise routinely shows only
-# the first: the seat is unassigned, the cycle has yet to close, and no cancellation exists to
-# find. Kept apart from SEAT_ASSIGNMENT_ACTIONS because dating a removal and attributing a grant
-# are asked for independently.
-SEAT_REVOCATION_ACTIONS: tuple[str, ...] = (
-    "copilot.cfb_seat_assignment_unassigned",
-    "copilot.cfb_seat_cancelled",
-    "copilot.cfb_seat_cancelled_by_staff",
-)
+# When a seat ended. ``cfb_seat_assignment_unassigned`` fires the moment the assignment is
+# removed, which is the act being reported: an administrator took the licence away, on a day
+# that is theirs alone.
+#
+# The ``cfb_seat_cancelled`` actions are deliberately *not* read. They fire when the billing
+# cycle closes, so they date the cycle rather than the removal - everybody unassigned during one
+# cycle shares a single cancellation day, and whether a person got their own date or that shared
+# one came down to which events the audit log happened to emit for them. One action is what makes
+# the column mean one thing for everybody. A seat cancelled with no unassignment event therefore
+# shows no date at all, which is this tool's usual posture: an absent date is reportable, an
+# inconsistent one is not.
+#
+# Kept apart from SEAT_ASSIGNMENT_ACTIONS because dating a removal and attributing a grant are
+# asked for independently.
+SEAT_REVOCATION_ACTIONS: tuple[str, ...] = ("copilot.cfb_seat_assignment_unassigned",)
 
 # The enterprise audit log retains 180 days. Asking for more is harmless but pointless.
 MAX_LOOKBACK_DAYS = 180
@@ -250,11 +254,11 @@ async def fetch_seat_revocation_events(
     *,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
 ) -> AuditPull:
-    """Gather Copilot seat-removal events, oldest first.
+    """Gather Copilot seat-unassignment events, oldest first.
 
-    Chronological order is what makes the last event for a person the one that describes how
-    their seat currently stands, so a cancellation that followed an unassignment supersedes it
-    - the day access actually stopped, rather than the day it was scheduled to.
+    One action, so chronological order settles only the repeat case: a seat unassigned, granted
+    again and unassigned a second time is described by its most recent removal. See
+    :data:`SEAT_REVOCATION_ACTIONS` for why the cancellation events are not among them.
     """
     return await fetch_audit_events(
         client, enterprise, actions=SEAT_REVOCATION_ACTIONS, lookback_days=lookback_days
